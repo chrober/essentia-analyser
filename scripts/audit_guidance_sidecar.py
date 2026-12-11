@@ -1,5 +1,6 @@
 """Private aggregate-only readiness report for a closed SQLite v3 Guidance sidecar."""
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -17,7 +18,9 @@ def audit(sidecar, bliss):
     for suffix in ('-wal', '-shm', '-journal'):
         if Path(str(sidecar) + suffix).exists():
             raise ValueError('SQLite companion present; close scanner and checkpoint before import')
-    with read_only(bliss) as b, read_only(sidecar) as s:
+    with closing(read_only(bliss)) as b, closing(read_only(sidecar)) as s:
+        b.execute('BEGIN')
+        s.execute('BEGIN')
         if s.execute('PRAGMA user_version').fetchone()[0] != 3:
             raise ValueError('SQLite v3 required')
         if s.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
