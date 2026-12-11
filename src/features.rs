@@ -478,7 +478,7 @@ fn persist_into(
     match (&report.decoder_diagnostics, expected_policy) {
         (None, None) => (),
         (Some(d), Some(policy)) if d.policy == policy &&
-            d.stderr_lines >= d.warning_count &&
+            d.valid_capture() &&
             (policy != crate::essentia_worker::DecoderPolicy::Reject || d.warning_count == 0) => (),
         _ => bail!("Missing, inconsistent or rejected decoder diagnostics in feature report"),
     }
@@ -550,6 +550,7 @@ fn record_decoder_diagnostic(
     conn: &Connection, track: &str, model: &str, key: &str, hash: Option<&str>,
     state: Option<(i64, i64)>, d: &crate::essentia_worker::DecoderDiagnostics, status: &str,
 ) -> Result<()> {
+    if !d.valid_capture() { bail!("Invalid bounded decoder message capture"); }
     conn.execute(
         "INSERT INTO feature_decode_diagnostics
          (track_file,model_id,model_key,policy,status,warning_count,stderr_lines,audio_sha256,file_size,modified_ns)
@@ -560,6 +561,20 @@ fn record_decoder_diagnostic(
           file_size=excluded.file_size,modified_ns=excluded.modified_ns,observed_at=CURRENT_TIMESTAMP",
         params![track,model,key,d.policy.name(),status,i64::try_from(d.warning_count)?,
             i64::try_from(d.stderr_lines)?,hash,state.map(|s|s.0),state.map(|s|s.1)],
+    )?;
+    conn.execute(
+        "INSERT INTO feature_decode_messages
+         (track_file,model_id,model_key,warning_messages_json,other_stderr_messages_json,
+          warning_messages_omitted,other_stderr_messages_omitted)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(track_file,model_id,model_key) DO UPDATE SET
+          warning_messages_json=excluded.warning_messages_json,
+          other_stderr_messages_json=excluded.other_stderr_messages_json,
+          warning_messages_omitted=excluded.warning_messages_omitted,
+          other_stderr_messages_omitted=excluded.other_stderr_messages_omitted",
+        params![track,model,key,serde_json::to_string(&d.warning_messages)?,
+            serde_json::to_string(&d.other_stderr_messages)?,
+            i64::try_from(d.warning_messages_omitted())?,i64::try_from(d.other_stderr_messages_omitted())?],
     )?;
     Ok(())
 }
@@ -845,7 +860,8 @@ fn is_scan_complete(
     if !is_current(conn, track, profiles, state)? { return Ok(false); }
     if let Some(policy) = crate::essentia_worker::guarded_policy(preprocessing) {
         let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_decode_diagnostics')",
+            "SELECT COUNT(*)=2 FROM sqlite_master WHERE type='table'
+             AND name IN ('feature_decode_diagnostics','feature_decode_messages')",
             [], |r| r.get(0),
         )?;
         if !exists { return Ok(false); }
@@ -853,6 +869,7 @@ fn is_scan_complete(
             let found: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM feature_decode_diagnostics d
                  JOIN feature_tracks t ON t.track_file=d.track_file AND t.model_id=d.model_id AND t.model_key=d.model_key
+                 JOIN feature_decode_messages m ON m.track_file=d.track_file AND m.model_id=d.model_id AND m.model_key=d.model_key
                  WHERE d.track_file=?1 AND d.model_id=?2 AND d.model_key=?3
                  AND d.file_size=?4 AND d.modified_ns=?5 AND d.policy=?6 AND d.audio_sha256=t.audio_sha256
                  AND ((d.status='clean' AND d.warning_count=0)
@@ -1014,9 +1031,13 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         });
         match outcome {
             Ok(diagnostics) => {
-                if let Some(d) = diagnostics.filter(|d| d.warning_count > 0) {
-                    summary.decoder_warned_accepted += 1;
-                    eprintln!("DECODER WARNINGS ACCEPTED {track}: {}", d.warning_count);
+                if let Some(d) = diagnostics.filter(|d| d.stderr_lines > 0) {
+                    if d.warning_count > 0 {
+                        summary.decoder_warned_accepted += 1;
+                        eprintln!("DECODER WARNINGS ACCEPTED {track}: {}{}", d.warning_count, d.console_messages());
+                    } else {
+                        eprintln!("NATIVE STDERR {track}: {} line(s){}", d.stderr_lines, d.console_messages());
+                    }
                 }
                 summary.analyzed += 1;
                 eprintln!("ANALYZED {} ({}/{})", track, summary.analyzed, summary.pending);
@@ -1072,9 +1093,13 @@ fn save_completion(
         {
             Ok(()) => {
                 diagnostics.add(&report);
-                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.warning_count > 0) {
-                    summary.decoder_warned_accepted += 1;
-                    eprintln!("DECODER WARNINGS ACCEPTED {}: {}", job.track, d.warning_count);
+                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0) {
+                    if d.warning_count > 0 {
+                        summary.decoder_warned_accepted += 1;
+                        eprintln!("DECODER WARNINGS ACCEPTED {}: {}{}", job.track, d.warning_count, d.console_messages());
+                    } else {
+                        eprintln!("NATIVE STDERR {}: {} line(s){}", job.track, d.stderr_lines, d.console_messages());
+                    }
                 }
                 summary.analyzed += 1;
                 if let Some(max) = policy.expected {
@@ -1660,18 +1685,39 @@ mod tests {
         assert!(profiles.iter().all(|p| !old_keys.contains(&p.model_key)));
         assert!(!is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
         assert!(persist_into(&mut conn, "song.mp3", &report, Some(state)).is_err());
-        report.decoder_diagnostics = Some(DecoderDiagnostics {policy: DecoderPolicy::Reject, warning_count: 1, stderr_lines: 1});
+        report.decoder_diagnostics = Some(DecoderDiagnostics {
+            warning_count: 1, stderr_lines: 1, warning_messages: vec!["original warning".into()],
+            ..DecoderDiagnostics::new(DecoderPolicy::Reject)
+        });
         assert!(persist_into(&mut conn, "song.mp3", &report, Some(state)).is_err());
-        report.decoder_diagnostics.as_mut().unwrap().warning_count = 0;
+        report.decoder_diagnostics = Some(DecoderDiagnostics::new(DecoderPolicy::Reject));
         persist_into(&mut conn, "song.mp3", &report, Some(state)).unwrap();
         assert!(is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
-        let err = anyhow::Error::new(DecoderRejected(DecoderDiagnostics {policy: DecoderPolicy::Reject, warning_count: 2, stderr_lines: 2}));
+        // A pre-message-capture guarded row is not silently treated as captured.
+        conn.execute("DELETE FROM feature_decode_messages", []).unwrap();
+        assert!(!is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
+        persist_into(&mut conn, "song.mp3", &report, Some(state)).unwrap();
+        let err = anyhow::Error::new(DecoderRejected(DecoderDiagnostics {
+            warning_count: 2, stderr_lines: 3,
+            warning_messages: vec!["original warning".into(), "original warning".into()],
+            other_stderr_messages: vec!["[mp3 @ fixture] detail".into()],
+            ..DecoderDiagnostics::new(DecoderPolicy::Reject)
+        }));
         assert!(record_decoder_rejection(&mut conn, "song.mp3", state, &profiles, &err).unwrap());
         assert!(!is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_diagnostics WHERE status='rejected' AND warning_count=2", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+        let (warnings, other, omitted): (String, String, i64) = conn.query_row(
+            "SELECT warning_messages_json,other_stderr_messages_json,warning_messages_omitted
+             FROM feature_decode_messages WHERE model_id='genre'", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&warnings).unwrap(), ["original warning", "original warning"]);
+        assert_eq!(serde_json::from_str::<Vec<String>>(&other).unwrap(), ["[mp3 @ fixture] detail"]);
+        assert_eq!(omitted, 0);
         persist_into(&mut conn, "song.mp3", &report, Some(state)).unwrap();
         assert!(is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_messages WHERE warning_messages_json='[]' AND other_stderr_messages_json='[]'", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
         drop(conn);
         std::fs::remove_file(db).unwrap();
     }

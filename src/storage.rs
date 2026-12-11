@@ -85,6 +85,20 @@ CREATE TABLE IF NOT EXISTS feature_decode_diagnostics (
     observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (track_file,model_id,model_key)
 );
+-- Text is separate from counts to preserve older guard observations and make
+-- absence of message capture distinguishable from an observed empty list.
+CREATE TABLE IF NOT EXISTS feature_decode_messages (
+    track_file TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    warning_messages_json TEXT NOT NULL,
+    other_stderr_messages_json TEXT NOT NULL,
+    warning_messages_omitted INTEGER NOT NULL CHECK(warning_messages_omitted >= 0),
+    other_stderr_messages_omitted INTEGER NOT NULL CHECK(other_stderr_messages_omitted >= 0),
+    PRIMARY KEY (track_file,model_id,model_key),
+    FOREIGN KEY (track_file,model_id,model_key)
+        REFERENCES feature_decode_diagnostics(track_file,model_id,model_key) ON DELETE CASCADE
+);
 "#;
 
 fn schema_version(conn: &Connection) -> Result<i64> {
@@ -104,7 +118,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
     let other_tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table'
            AND name NOT LIKE 'sqlite_%'
-           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics')",
+           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics', 'feature_decode_messages')",
         [],
         |row| row.get(0),
     )?;

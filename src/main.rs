@@ -449,6 +449,9 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{} patches: {}", report.patches_analyzed, report.audio_path);
+                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0) {
+                    eprintln!("NATIVE STDERR {}: {} AudioLoader warning/error line(s){}", report.audio_path, d.warning_count, d.console_messages());
+                }
                 for (id, result) in &report.classifications {
                     println!("[{id}] {}", result.capability);
                     let mut sorted: Vec<_> = result.scores.iter().collect();

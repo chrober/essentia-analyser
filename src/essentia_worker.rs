@@ -43,29 +43,91 @@ pub struct DecoderDiagnostics {
     pub policy: DecoderPolicy,
     pub warning_count: u64,
     pub stderr_lines: u64,
+    pub warning_messages: Vec<String>,
+    pub other_stderr_messages: Vec<String>,
+}
+
+const MAX_CAPTURE_MESSAGES: usize = 64;
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+
+impl DecoderDiagnostics {
+    pub fn new(policy: DecoderPolicy) -> Self {
+        Self { policy, warning_count: 0, stderr_lines: 0,
+            warning_messages: Vec::new(), other_stderr_messages: Vec::new() }
+    }
+
+    pub fn warning_messages_omitted(&self) -> u64 {
+        self.warning_count.saturating_sub(self.warning_messages.len() as u64)
+    }
+
+    pub fn other_stderr_messages_omitted(&self) -> u64 {
+        self.stderr_lines.saturating_sub(self.warning_count)
+            .saturating_sub(self.other_stderr_messages.len() as u64)
+    }
+
+    pub fn valid_capture(&self) -> bool {
+        self.warning_count <= self.stderr_lines &&
+            self.warning_messages.len() as u64 <= self.warning_count &&
+            self.other_stderr_messages.len() as u64 <= self.stderr_lines - self.warning_count &&
+            [&self.warning_messages, &self.other_stderr_messages].iter().all(|messages| {
+                messages.len() <= MAX_CAPTURE_MESSAGES &&
+                    messages.iter().map(|message| message.len()).sum::<usize>() <= MAX_CAPTURE_BYTES
+            })
+    }
+
+    /// Retain the actual diagnostic text in SQLite/JSON. Escape terminal
+    /// control characters only for human-readable output.
+    pub fn console_messages(&self) -> String {
+        use std::fmt::Write as _;
+        let mut output = String::new();
+        for (label, messages, omitted) in [
+            ("FFmpeg/AudioLoader", &self.warning_messages, self.warning_messages_omitted()),
+            ("Native stderr", &self.other_stderr_messages, self.other_stderr_messages_omitted()),
+        ] {
+            for message in messages {
+                let escaped: String = message.chars().flat_map(|ch| {
+                    if ch.is_control() { ch.escape_default().collect::<Vec<_>>() }
+                    else { vec![ch] }
+                }).collect();
+                let _ = write!(output, "\n  {label}: {escaped}");
+            }
+            if omitted > 0 {
+                let _ = write!(output, "\n  {label}: {omitted} additional line(s) omitted by capture limit");
+            }
+        }
+        output
+    }
+}
+
+fn retain_message(messages: &mut Vec<String>, text: &str) {
+    if messages.len() < MAX_CAPTURE_MESSAGES &&
+        messages.iter().map(|m| m.len()).sum::<usize>() + text.len() <= MAX_CAPTURE_BYTES
+    {
+        messages.push(text.to_owned());
+    }
 }
 
 #[derive(Debug)]
 pub struct DecoderRejected(pub DecoderDiagnostics);
 impl std::fmt::Display for DecoderRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DECODER WARNINGS REJECTED: {} AudioLoader warning/error lines", self.0.warning_count)
+        write!(f, "DECODER WARNINGS REJECTED: {} AudioLoader warning/error lines{}", self.0.warning_count, self.0.console_messages())
     }
 }
 impl std::error::Error for DecoderRejected {}
 
 /// Drain stderr concurrently with binary stdout. Never accumulate an unbounded
-/// log or expose source paths from native messages. Count complete lines, not
-/// pipe chunks; an overlong line makes the observation unusable.
+/// log. Preserve complete diagnostic lines locally (including repeats);
+/// count lines, not pipe chunks. An overlong line makes the observation unusable.
 fn collect_decoder_diagnostics(mut input: impl Read, policy: DecoderPolicy) -> Result<DecoderDiagnostics> {
     const MAX_LINE: usize = 8192;
-    let mut result = DecoderDiagnostics { policy, warning_count: 0, stderr_lines: 0 };
+    let mut result = DecoderDiagnostics::new(policy);
     let mut line = Vec::new();
     let mut buf = [0u8; 4096];
     let mut overlong = false;
     fn count(line: &[u8], d: &mut DecoderDiagnostics) {
         d.stderr_lines = d.stderr_lines.saturating_add(1);
-        let text = String::from_utf8_lossy(line);
+        let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
         // Essentia's logger prefixes WARNING/ERROR; match AudioLoader, not
         // arbitrary unrelated warnings. Explicit known failure text also
         // covers builds without the standard logger prefix.
@@ -76,6 +138,11 @@ fn collect_decoder_diagnostics(mut input: impl Read, policy: DecoderPolicy) -> R
              text.contains("Error reading frame"))
         {
             d.warning_count = d.warning_count.saturating_add(1);
+            retain_message(&mut d.warning_messages, &text);
+        } else {
+            // Raw FFmpeg messages (e.g. "[mp3 @ ...]") are also useful.
+            // Separate their quota so startup noise cannot hide AudioLoader warnings.
+            retain_message(&mut d.other_stderr_messages, &text);
         }
     }
     loop {
@@ -329,21 +396,31 @@ impl EssentiaWorker {
         });
         let remaining = || self.timeout.saturating_sub(started.elapsed());
         let result = (|| -> Result<NativePatches> {
-            let mut patches = rx.recv_timeout(remaining())
-                .context("Guarded native worker response deadline or transport failure")??;
+            let response = rx.recv_timeout(remaining())
+                .context("Guarded native worker response deadline or transport failure")?;
             let diagnostics = diagnostic_rx.recv_timeout(remaining())
                 .context("Guarded native decoder diagnostics deadline or transport failure")??;
-            loop {
-                if let Some(status) = io.child.try_wait()? {
-                    if !status.success() { bail!("Guarded native worker exited unsuccessfully: {status}"); }
-                    break;
-                }
-                if remaining().is_zero() { bail!("Guarded native worker exit deadline exceeded"); }
+            let status = loop {
+                if let Some(status) = io.child.try_wait()? { break status; }
+                if remaining().is_zero() { bail!("Guarded native worker exit deadline exceeded{}", diagnostics.console_messages()); }
                 std::thread::sleep(remaining().min(Duration::from_millis(5)));
-            }
+            };
+            // Keep the original text even if a completed worker response
+            // reports an error. Rejection remains typed for the scan writer.
             if policy == DecoderPolicy::Reject && diagnostics.warning_count != 0 {
-                return Err(DecoderRejected(diagnostics).into());
+                let rejection = anyhow::Error::new(DecoderRejected(diagnostics));
+                if !status.success() {
+                    return Err(rejection.context(format!("Guarded native worker exited unsuccessfully: {status}")));
+                }
+                if let Err(error) = response {
+                    return Err(rejection.context(format!("Native response failed: {error:#}")));
+                }
+                return Err(rejection);
             }
+            if !status.success() {
+                bail!("Guarded native worker exited unsuccessfully: {status}{}", diagnostics.console_messages());
+            }
+            let mut patches = response.with_context(|| format!("Native response failed{}", diagnostics.console_messages()))?;
             patches.decoder_diagnostics = Some(diagnostics);
             Ok(patches)
         })();
@@ -698,7 +775,35 @@ mod tests {
         let d = collect_decoder_diagnostics(Cursor::new(input), DecoderPolicy::Reject).unwrap();
         assert_eq!(d.warning_count, 2);
         assert_eq!(d.stderr_lines, 3);
+        assert_eq!(d.warning_messages, [
+            "[ WARNING  ] AudioLoader: avcodec_send_packet error: Invalid data",
+            "AudioLoader: Error reading frame: I/O error",
+        ]);
+        assert_eq!(d.other_stderr_messages, ["[ WARNING  ] unrelated"]);
+        assert!(d.valid_capture());
+        assert_eq!(d.warning_messages_omitted(), 0);
         assert!(collect_decoder_diagnostics(Cursor::new(vec![b'x'; 8193]), DecoderPolicy::Accept).is_err());
+    }
+
+    #[test]
+    fn guarded_diagnostics_preserve_repeated_messages_and_bound_each_category() {
+        let warning = "[ WARNING  ] AudioLoader: avcodec_send_packet error: Invalid data";
+        let noise = "[mp3 @ 0x1234] decoder detail";
+        let input = format!("{}{}", format!("{noise}\n").repeat(100), format!("{warning}\n").repeat(100));
+        let d = collect_decoder_diagnostics(Cursor::new(input), DecoderPolicy::Accept).unwrap();
+        assert_eq!(d.warning_count, 100);
+        assert_eq!(d.stderr_lines, 200);
+        assert_eq!(d.warning_messages, vec![warning.to_owned(); 64]);
+        assert_eq!(d.other_stderr_messages, vec![noise.to_owned(); 64]);
+        assert_eq!(d.warning_messages_omitted(), 36);
+        assert_eq!(d.other_stderr_messages_omitted(), 36);
+        assert!(d.valid_capture());
+        assert!(d.console_messages().contains("36 additional line(s) omitted"));
+        let long = format!("{warning} {}\n", "x".repeat(7000));
+        let d = collect_decoder_diagnostics(Cursor::new(long.repeat(20)), DecoderPolicy::Reject).unwrap();
+        assert_eq!(d.warning_count, 20);
+        assert!(d.warning_messages.len() < 20);
+        assert!(d.valid_capture());
     }
 
     #[test]
@@ -707,13 +812,21 @@ mod tests {
         let mut worker = EssentiaWorker::new(PathBuf::from(&exe))
             .with_decoder_policy(Some(DecoderPolicy::Reject));
         let bad = worker.analyze(Path::new("decode-warning.wav"), Some(1)).err().unwrap();
-        assert_eq!(bad.downcast_ref::<DecoderRejected>().unwrap().0.warning_count, 2);
+        let diagnostic = &bad.downcast_ref::<DecoderRejected>().unwrap().0;
+        assert_eq!(diagnostic.warning_count, 2);
+        assert!(diagnostic.warning_messages[0].contains("avcodec_send_packet error"));
+        assert!(diagnostic.warning_messages[1].contains("avcodec_receive_frame error"));
+        assert_eq!(diagnostic.other_stderr_messages, ["[mp3 @ fixture] original FFmpeg detail"]);
+        assert!(format!("{bad:#}").contains("[mp3 @ fixture] original FFmpeg detail"));
         let good = worker.analyze(Path::new("good.wav"), Some(1)).unwrap();
         assert_eq!(good.decoder_diagnostics.unwrap().warning_count, 0);
         let mut accept = EssentiaWorker::new(PathBuf::from(exe))
             .with_decoder_policy(Some(DecoderPolicy::Accept));
         let degraded = accept.analyze(Path::new("decode-warning.wav"), Some(1)).unwrap();
-        assert_eq!(degraded.decoder_diagnostics.unwrap().warning_count, 2);
+        let diagnostic = degraded.decoder_diagnostics.unwrap();
+        assert_eq!(diagnostic.warning_count, 2);
+        assert_eq!(diagnostic.warning_messages.len(), 2);
+        assert_eq!(diagnostic.other_stderr_messages.len(), 1);
         assert_eq!(degraded.patches.len(), 1);
     }
 
