@@ -104,6 +104,10 @@ enum Action {
         /// Hard wall-clock limit per C++ worker request, including first handshake.
         #[arg(long, default_value_t = 900)]
         essentia_timeout_seconds: u64,
+        /// Isolate native decoder diagnostics per song; reject or explicitly accept warned audio.
+        /// Omission retains legacy persistent-worker behavior.
+        #[arg(long, value_parser = ["reject", "accept"])]
+        decoder_warning_policy: Option<String>,
         #[arg(long)]
         max_patches: Option<usize>,
         #[arg(long, default_value_t = 1)]
@@ -161,6 +165,10 @@ enum Action {
         /// Hard wall-clock limit per native worker song/handshake (1..7200 seconds).
         #[arg(long, default_value_t = 900)]
         essentia_timeout_seconds: u64,
+        /// Isolate native decoder diagnostics per song; reject or explicitly accept warned audio.
+        /// Omission retains legacy persistent-worker behavior.
+        #[arg(long, value_parser = ["reject", "accept"])]
+        decoder_warning_policy: Option<String>,
         /// Optional Windows process priority, independent of fixed workers.
         /// Also applies to native Essentia children through CreateProcess flags.
         #[arg(long, value_parser = ["normal", "below-normal", "above-normal"])]
@@ -412,14 +420,14 @@ fn main() -> Result<()> {
         }
         Action::AnalyzeFeatures {
             source, models_dir, registry, models, audio_backend,
-            essentia_worker, essentia_timeout_seconds, max_patches, threads, json, db, track_key,
+            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, max_patches, threads, json, db, track_key,
         } => {
             if db.is_some() != track_key.is_some() {
                 bail!("--db and --track-key must be specified together");
             }
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
-            )?;
+            )?.with_decoder_policy(decoder_warning_policy.as_deref())?;
             let mut profiles = features::load_profiles(&models_dir, registry.as_deref(), &models)?;
             features::retarget_profiles(&mut profiles, &backend)?;
             let mut engine = features::FeatureEngine::with_backend(profiles, threads, &backend)?;
@@ -455,7 +463,7 @@ fn main() -> Result<()> {
         Action::ScanFeatures {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, max_new, max_errors, threads, workers,
-            audio_backend, essentia_worker, essentia_timeout_seconds,
+            audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
             priority, dry_run, json,
         } => {
             if tracks_file.is_some() && library_root.is_some() {
@@ -470,7 +478,7 @@ fn main() -> Result<()> {
             )?;
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
-            )?;
+            )?.with_decoder_policy(decoder_warning_policy.as_deref())?;
             let mut summary = features::scan(features::ScanOptions {
                 bliss_db: bliss_db.as_deref(), tracks_file: tracks_file.as_deref(),
                 embedding_dir: embedding_dir.as_deref(),

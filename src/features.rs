@@ -224,6 +224,8 @@ pub struct FeatureReport {
     pub threads: usize,
     pub timings: Timing,
     pub classifications: BTreeMap<String, ClassificationResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoder_diagnostics: Option<crate::essentia_worker::DecoderDiagnostics>,
 }
 
 pub struct FeatureEngine {
@@ -290,10 +292,10 @@ impl FeatureEngine {
         }
         let frontend = match backend {
             BackendChoice::Rust => None,
-            BackendChoice::Essentia { executable, timeout_seconds, .. } =>
+            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, .. } =>
                 Some(EssentiaWorker::with_timeout(
                     executable.clone(), std::time::Duration::from_secs(*timeout_seconds),
-                )),
+                ).with_decoder_policy(*decoder_policy)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
@@ -316,10 +318,10 @@ impl FeatureEngine {
             bail!("Audio file does not exist: {}", path.display());
         }
         let started = Instant::now();
-        let (patches, decode_seconds, features_seconds) = match self.frontend.as_mut() {
+        let (patches, decode_seconds, features_seconds, decoder_diagnostics) = match self.frontend.as_mut() {
             Some(worker) => {
                 let native = worker.analyze(path, max_patches)?;
-                (native.patches, native.decode_seconds, native.features_seconds)
+                (native.patches, native.decode_seconds, native.features_seconds, native.decoder_diagnostics)
             }
             None => {
                 let at = Instant::now();
@@ -328,7 +330,7 @@ impl FeatureEngine {
                 let at = Instant::now();
                 let mel = preprocess::mel_spectrogram(&audio)?;
                 let patches = preprocess::patches(&mel, max_patches)?;
-                (patches, decode_seconds, at.elapsed().as_secs_f64())
+                (patches, decode_seconds, at.elapsed().as_secs_f64(), None)
             }
         };
         let count = patches.len();
@@ -403,7 +405,7 @@ impl FeatureEngine {
                 inference_seconds,
                 total_seconds: started.elapsed().as_secs_f64() + model_load_seconds,
             },
-            classifications,
+            classifications, decoder_diagnostics,
         })
     }
 }
@@ -472,6 +474,14 @@ fn persist_into(
     {
         bail!("Malformed feature report");
     }
+    let expected_policy = crate::essentia_worker::guarded_policy(report.preprocessing_version);
+    match (&report.decoder_diagnostics, expected_policy) {
+        (None, None) => (),
+        (Some(d), Some(policy)) if d.policy == policy &&
+            d.stderr_lines >= d.warning_count &&
+            (policy != crate::essentia_worker::DecoderPolicy::Reject || d.warning_count == 0) => (),
+        _ => bail!("Missing, inconsistent or rejected decoder diagnostics in feature report"),
+    }
     let tx = conn.transaction()?;
     for (id, classifier) in &report.classifications {
         if classifier.aggregation != classifier.output_type.aggregation() {
@@ -527,9 +537,50 @@ fn persist_into(
                 params![track_key, id, size, modified, key],
             )?;
         }
+        if let Some(d) = &report.decoder_diagnostics {
+            record_decoder_diagnostic(&tx, track_key, id, &key, Some(&report.audio_sha256),
+                state, d, if d.warning_count == 0 { "clean" } else { "accepted" })?;
+        }
     }
     tx.commit()?;
     Ok(())
+}
+
+fn record_decoder_diagnostic(
+    conn: &Connection, track: &str, model: &str, key: &str, hash: Option<&str>,
+    state: Option<(i64, i64)>, d: &crate::essentia_worker::DecoderDiagnostics, status: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO feature_decode_diagnostics
+         (track_file,model_id,model_key,policy,status,warning_count,stderr_lines,audio_sha256,file_size,modified_ns)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(track_file,model_id,model_key) DO UPDATE SET
+          policy=excluded.policy,status=excluded.status,warning_count=excluded.warning_count,
+          stderr_lines=excluded.stderr_lines,audio_sha256=excluded.audio_sha256,
+          file_size=excluded.file_size,modified_ns=excluded.modified_ns,observed_at=CURRENT_TIMESTAMP",
+        params![track,model,key,d.policy.name(),status,i64::try_from(d.warning_count)?,
+            i64::try_from(d.stderr_lines)?,hash,state.map(|s|s.0),state.map(|s|s.1)],
+    )?;
+    Ok(())
+}
+
+fn record_decoder_rejection(
+    conn: &mut Connection, track: &str, state: (i64,i64),
+    profiles: &[Profile], error: &anyhow::Error,
+) -> Result<bool> {
+    let Some(rejected) = error.downcast_ref::<crate::essentia_worker::DecoderRejected>() else { return Ok(false); };
+    let tx = conn.transaction()?;
+    for profile in profiles {
+        record_decoder_diagnostic(&tx, track, &profile.descriptor.id, &profile.model_key,
+            None, Some(state), &rejected.0, "rejected")?;
+        // Never allow an older feature row with this exact guarded model
+        // identity to be presented as a successfully verified retry.
+        // Leave rows from other models/policies and the input library alone.
+        tx.execute("DELETE FROM feature_tracks WHERE track_file=?1 AND model_id=?2 AND model_key=?3",
+            params![track, profile.descriptor.id, profile.model_key])?;
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 fn is_current(
@@ -563,6 +614,8 @@ pub struct ScanSummary {
     analyzed: usize,
     missing_files: usize,
     failures: usize,
+    decoder_rejected: usize,
+    decoder_warned_accepted: usize,
     limit_reached: bool,
     elapsed_seconds: f64,
     model_sessions_initialized: bool,
@@ -790,6 +843,26 @@ fn is_scan_complete(
     embedding_dir: Option<&Path>, preprocessing: &str,
 ) -> Result<bool> {
     if !is_current(conn, track, profiles, state)? { return Ok(false); }
+    if let Some(policy) = crate::essentia_worker::guarded_policy(preprocessing) {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_decode_diagnostics')",
+            [], |r| r.get(0),
+        )?;
+        if !exists { return Ok(false); }
+        for profile in profiles {
+            let found: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM feature_decode_diagnostics d
+                 JOIN feature_tracks t ON t.track_file=d.track_file AND t.model_id=d.model_id AND t.model_key=d.model_key
+                 WHERE d.track_file=?1 AND d.model_id=?2 AND d.model_key=?3
+                 AND d.file_size=?4 AND d.modified_ns=?5 AND d.policy=?6 AND d.audio_sha256=t.audio_sha256
+                 AND ((d.status='clean' AND d.warning_count=0)
+                    OR (?6='accept' AND d.status='accepted' AND d.warning_count>0))",
+                params![track,profile.descriptor.id,profile.model_key,state.0,state.1,policy.name()],
+                |r| r.get(0),
+            )?;
+            if found != 1 { return Ok(false); }
+        }
+    }
     let Some(dir) = embedding_dir else { return Ok(true); };
     let profile = &profiles[0];
     let model = &profile.descriptor.embedding_model;
@@ -867,7 +940,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         workers: if options.dry_run { 0 } else { 1 },
         bliss_tracks: tracks.len(),
         checked: 0, up_to_date: 0, pending: 0, analyzed: 0,
-        missing_files: 0, failures: 0, limit_reached: false,
+        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None,
@@ -936,14 +1009,23 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
             persist_scan_output(
                 conn.as_mut().expect("writable feature database"), &track, state,
                 &report, engine.take_song_embedding(), options.embedding_dir,
-            )
+            )?;
+            Ok(report.decoder_diagnostics)
         });
         match outcome {
-            Ok(()) => {
+            Ok(diagnostics) => {
+                if let Some(d) = diagnostics.filter(|d| d.warning_count > 0) {
+                    summary.decoder_warned_accepted += 1;
+                    eprintln!("DECODER WARNINGS ACCEPTED {track}: {}", d.warning_count);
+                }
                 summary.analyzed += 1;
                 eprintln!("ANALYZED {} ({}/{})", track, summary.analyzed, summary.pending);
             }
             Err(error) => {
+                if record_decoder_rejection(conn.as_mut().expect("writable feature database"),
+                    &track, state, &profiles, &error)? {
+                    summary.decoder_rejected += 1;
+                }
                 summary.failures += 1;
                 eprintln!("ANALYSIS FAILED {track}: {error:#}");
             }
@@ -969,6 +1051,7 @@ type FeatureCompletion = (
 struct CompletionPolicy<'a> {
     expected: Option<usize>,
     embedding_dir: Option<&'a Path>,
+    profiles: &'a [Profile],
 }
 
 fn save_completion(
@@ -989,6 +1072,10 @@ fn save_completion(
         {
             Ok(()) => {
                 diagnostics.add(&report);
+                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.warning_count > 0) {
+                    summary.decoder_warned_accepted += 1;
+                    eprintln!("DECODER WARNINGS ACCEPTED {}: {}", job.track, d.warning_count);
+                }
                 summary.analyzed += 1;
                 if let Some(max) = policy.expected {
                     eprintln!("ANALYZED {} ({}/{})", job.track, summary.analyzed, max);
@@ -1003,6 +1090,9 @@ fn save_completion(
             }
         },
         Err(err) => {
+            if record_decoder_rejection(conn, &job.track, job.state, policy.profiles, &err)? {
+                summary.decoder_rejected += 1;
+            }
             summary.failures += 1;
             eprintln!("ANALYSIS FAILED {}: {err:#}", job.track);
         }
@@ -1043,7 +1133,7 @@ fn scan_parallel(
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: pool_size, bliss_tracks: tracks.len(),
         checked: 0, up_to_date: 0, pending: 0, analyzed: 0,
-        missing_files: 0, failures: 0, limit_reached: false,
+        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None,
@@ -1150,7 +1240,7 @@ fn scan_parallel(
                 let failures_before = summary.failures;
                 save_completion(
                     &result_rx, &mut conn, &mut summary, &mut diagnostics,
-                    &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir },
+                    &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles },
                 )?;
                 in_flight -= 1;
                 if summary.failures > failures_before {
@@ -1160,7 +1250,7 @@ fn scan_parallel(
                     while in_flight > 0 {
                         save_completion(
                             &result_rx, &mut conn, &mut summary, &mut diagnostics,
-                            &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir },
+                            &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles },
                         )?;
                         in_flight -= 1;
                     }
@@ -1185,7 +1275,7 @@ fn scan_parallel(
         while in_flight > 0 {
             save_completion(
                 &result_rx, &mut conn, &mut summary, &mut diagnostics,
-                &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir },
+                &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles },
             )?;
             in_flight -= 1;
         }
@@ -1325,6 +1415,7 @@ mod tests {
     fn fake_report() -> FeatureReport {
         FeatureReport {
             schema_version: 3, preprocessing_version: PREPROCESSING,
+            decoder_diagnostics: None,
             aggregation: AGGREGATION, audio_path: "track.flac".to_owned(),
             audio_sha256: "c".repeat(64), sample_rate: 16000,
             patches_analyzed: 5, threads: 1,
@@ -1510,7 +1601,7 @@ mod tests {
         let mk_backend = |fingerprint: &str| BackendChoice::Essentia {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: fingerprint.repeat(64),
-            deployment_sha256: None, timeout_seconds: 900,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None,
         };
         let mut first = vec![original.clone()];
         let mut second = vec![original];
@@ -1524,7 +1615,7 @@ mod tests {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: "c".repeat(64),
             deployment_sha256: Some("d".repeat(64)),
-            timeout_seconds: 900,
+            timeout_seconds: 900, decoder_policy: None,
         };
         retarget_profiles(&mut with_dependencies, &installed).unwrap();
         assert_eq!(
@@ -1532,6 +1623,57 @@ mod tests {
             "d".repeat(64)
         );
         assert_ne!(with_dependencies[0].model_key, first[0].model_key);
+    }
+
+    #[test]
+    fn guarded_feature_rows_require_matching_observation_and_rejected_attempt_is_retryable() {
+        use crate::essentia_worker::{DecoderDiagnostics, DecoderPolicy, DecoderRejected};
+        let db = std::env::temp_dir().join(format!(
+            "decoder-guard-test-{}-{}.db", std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        let state = (1234, 42);
+        let mut report = fake_report();
+        persist_into(&mut conn, "song.mp3", &report, Some(state)).unwrap();
+        let old_keys: Vec<_> = report.classifications.values().map(|r| r.model_key.clone()).collect();
+        let backend = BackendChoice::Essentia {
+            executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject),
+        };
+        report.preprocessing_version = backend.preprocessing();
+        let profiles: Vec<_> = report.classifications.iter_mut().map(|(id, classifier)| {
+            let labels: Vec<_> = classifier.scores.keys().cloned().collect();
+            classifier.model_key = storage::model_key_for(&classifier.embedding_model,
+                &classifier.classification_model, &classifier.models_sha256,
+                report.preprocessing_version, classifier.aggregation, &labels, false).unwrap();
+            let descriptor = Descriptor {
+                id: id.clone(), capability: classifier.capability.clone(),
+                embedding_model: classifier.embedding_model.clone(),
+                classification_model: classifier.classification_model.clone(),
+                metadata: "fixture.json".into(), embedding_dimensions: 1280,
+                expected_classes: labels.len(), output_type: classifier.output_type,
+            };
+            Profile { descriptor, labels, encoder_path: PathBuf::new(), head_path: PathBuf::new(),
+                hashes: classifier.models_sha256.clone(), model_key: classifier.model_key.clone() }
+        }).collect();
+        assert!(profiles.iter().all(|p| !old_keys.contains(&p.model_key)));
+        assert!(!is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
+        assert!(persist_into(&mut conn, "song.mp3", &report, Some(state)).is_err());
+        report.decoder_diagnostics = Some(DecoderDiagnostics {policy: DecoderPolicy::Reject, warning_count: 1, stderr_lines: 1});
+        assert!(persist_into(&mut conn, "song.mp3", &report, Some(state)).is_err());
+        report.decoder_diagnostics.as_mut().unwrap().warning_count = 0;
+        persist_into(&mut conn, "song.mp3", &report, Some(state)).unwrap();
+        assert!(is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
+        let err = anyhow::Error::new(DecoderRejected(DecoderDiagnostics {policy: DecoderPolicy::Reject, warning_count: 2, stderr_lines: 2}));
+        assert!(record_decoder_rejection(&mut conn, "song.mp3", state, &profiles, &err).unwrap());
+        assert!(!is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_diagnostics WHERE status='rejected' AND warning_count=2", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+        persist_into(&mut conn, "song.mp3", &report, Some(state)).unwrap();
+        assert!(is_scan_complete(&conn, "song.mp3", &profiles, state, None, report.preprocessing_version).unwrap());
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
     }
 
     #[test]

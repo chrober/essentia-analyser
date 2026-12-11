@@ -69,6 +69,22 @@ CREATE TABLE IF NOT EXISTS feature_track_state (
     PRIMARY KEY (track_file, model_id),
     FOREIGN KEY (track_file, model_id) REFERENCES feature_tracks(track_file, model_id) ON DELETE CASCADE
 );
+-- Additive schema-v3 diagnostics; rejected attempts intentionally have no
+-- foreign key to feature_tracks or feature_models, since neither was written.
+CREATE TABLE IF NOT EXISTS feature_decode_diagnostics (
+    track_file TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    policy TEXT NOT NULL CHECK(policy IN ('reject','accept')),
+    status TEXT NOT NULL CHECK(status IN ('clean','accepted','rejected')),
+    warning_count INTEGER NOT NULL CHECK(warning_count >= 0),
+    stderr_lines INTEGER NOT NULL CHECK(stderr_lines >= warning_count),
+    audio_sha256 TEXT,
+    file_size INTEGER,
+    modified_ns INTEGER,
+    observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (track_file,model_id,model_key)
+);
 "#;
 
 fn schema_version(conn: &Connection) -> Result<i64> {
@@ -88,7 +104,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
     let other_tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table'
            AND name NOT LIKE 'sqlite_%'
-           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state')",
+           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics')",
         [],
         |row| row.get(0),
     )?;

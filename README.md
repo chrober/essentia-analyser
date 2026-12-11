@@ -1,5 +1,7 @@
 # Essentia Analyser
 
+Experimental decoder-warning guard: see [per-track native decoder diagnostics and retry policy](docs/native-decoder-warning-guard.md). This branch retains compatibility with the existing verified EFW1 worker bundle.
+
 Portable offline **Rust + original Essentia C++ audio feature analyser**. This is the dedicated application repository extracted from [`bliss-mood-poc`](https://github.com/chrober/bliss-mood-poc). The latter remains an independent research and experiment laboratory (WP1 General Metric, WP2 Personal Metric, WP3 Bliss↔Essentia relationships).
 
 ## Mission: free and open source for the Lyrion community

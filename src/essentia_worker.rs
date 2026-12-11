@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use crate::{preprocess, sha256_file};
 
@@ -17,6 +17,86 @@ const MAX_ERROR_BYTES: usize = 4_096;
 const VALUES_PER_PATCH: usize = preprocess::PATCH_FRAMES * preprocess::MEL_BANDS;
 pub const CPP_PREPROCESSING: &str = "experimental-essentia-cpp-dsp-v1-unvalidated";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoderPolicy { Reject, Accept }
+
+impl DecoderPolicy {
+    pub fn name(self) -> &'static str {
+        match self { Self::Reject => "reject", Self::Accept => "accept" }
+    }
+    fn preprocessing(self) -> &'static str {
+        match self {
+            Self::Reject => "experimental-essentia-cpp-dsp-v1-decoder-guard-reject-v1-unvalidated",
+            Self::Accept => "experimental-essentia-cpp-dsp-v1-decoder-guard-accept-v1-unvalidated",
+        }
+    }
+}
+
+pub fn guarded_policy(preprocessing: &str) -> Option<DecoderPolicy> {
+    [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
+        .find(|policy| policy.preprocessing() == preprocessing)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DecoderDiagnostics {
+    pub policy: DecoderPolicy,
+    pub warning_count: u64,
+    pub stderr_lines: u64,
+}
+
+#[derive(Debug)]
+pub struct DecoderRejected(pub DecoderDiagnostics);
+impl std::fmt::Display for DecoderRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DECODER WARNINGS REJECTED: {} AudioLoader warning/error lines", self.0.warning_count)
+    }
+}
+impl std::error::Error for DecoderRejected {}
+
+/// Drain stderr concurrently with binary stdout. Never accumulate an unbounded
+/// log or expose source paths from native messages. Count complete lines, not
+/// pipe chunks; an overlong line makes the observation unusable.
+fn collect_decoder_diagnostics(mut input: impl Read, policy: DecoderPolicy) -> Result<DecoderDiagnostics> {
+    const MAX_LINE: usize = 8192;
+    let mut result = DecoderDiagnostics { policy, warning_count: 0, stderr_lines: 0 };
+    let mut line = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut overlong = false;
+    fn count(line: &[u8], d: &mut DecoderDiagnostics) {
+        d.stderr_lines = d.stderr_lines.saturating_add(1);
+        let text = String::from_utf8_lossy(line);
+        // Essentia's logger prefixes WARNING/ERROR; match AudioLoader, not
+        // arbitrary unrelated warnings. Explicit known failure text also
+        // covers builds without the standard logger prefix.
+        if text.contains("AudioLoader:") &&
+            (text.contains("WARNING") || text.contains("ERROR") ||
+             text.contains("avcodec_send_packet error") ||
+             text.contains("avcodec_receive_frame error") ||
+             text.contains("Error reading frame"))
+        {
+            d.warning_count = d.warning_count.saturating_add(1);
+        }
+    }
+    loop {
+        let n = input.read(&mut buf).context("Cannot read native decoder diagnostics")?;
+        if n == 0 { break; }
+        for &byte in &buf[..n] {
+            if byte == b'\n' {
+                count(&line, &mut result);
+                line.clear();
+            } else if line.len() < MAX_LINE {
+                line.push(byte);
+            } else {
+                overlong = true;
+            }
+        }
+    }
+    if !line.is_empty() { count(&line, &mut result); }
+    if overlong { bail!("Native decoder diagnostic line exceeds capture bound"); }
+    Ok(result)
+}
+
 #[derive(Clone, Debug)]
 pub enum BackendChoice {
     Rust,
@@ -25,6 +105,7 @@ pub enum BackendChoice {
         worker_sha256: String,
         deployment_sha256: Option<String>,
         timeout_seconds: u64,
+        decoder_policy: Option<DecoderPolicy>,
     },
 }
 
@@ -113,6 +194,7 @@ impl BackendChoice {
                 let deployment_sha256 = None;
                 Ok(Self::Essentia {
                     executable, worker_sha256, deployment_sha256, timeout_seconds,
+                    decoder_policy: None,
                 })
             }
             ("rust", Some(_)) => bail!("--essentia-worker requires --audio-backend essentia"),
@@ -121,9 +203,24 @@ impl BackendChoice {
         }
     }
 
+    pub fn with_decoder_policy(mut self, policy: Option<&str>) -> Result<Self> {
+        if let Some(policy) = policy {
+            let parsed = match policy {
+                "reject" => DecoderPolicy::Reject,
+                "accept" => DecoderPolicy::Accept,
+                _ => bail!("Unsupported decoder warning policy"),
+            };
+            match &mut self {
+                Self::Essentia { decoder_policy, .. } => *decoder_policy = Some(parsed),
+                Self::Rust => bail!("--decoder-warning-policy requires --audio-backend essentia"),
+            }
+        }
+        Ok(self)
+    }
     pub fn preprocessing(&self) -> &'static str {
         match self {
             Self::Rust => crate::audio_decode::RUST_PREPROCESSING,
+            Self::Essentia { decoder_policy: Some(policy), .. } => policy.preprocessing(),
             Self::Essentia { .. } => CPP_PREPROCESSING,
         }
     }
@@ -142,6 +239,7 @@ pub struct NativePatches {
     pub patches: Vec<Vec<f32>>,
     pub decode_seconds: f64,
     pub features_seconds: f64,
+    pub decoder_diagnostics: Option<DecoderDiagnostics>,
 }
 
 struct ChildIo {
@@ -169,6 +267,7 @@ pub struct EssentiaWorker {
     executable: PathBuf,
     child: Option<ChildIo>,
     timeout: Duration,
+    decoder_policy: Option<DecoderPolicy>,
 }
 
 impl EssentiaWorker {
@@ -178,7 +277,81 @@ impl EssentiaWorker {
     }
 
     pub fn with_timeout(executable: PathBuf, timeout: Duration) -> Self {
-        Self { executable, child: None, timeout }
+        Self { executable, child: None, timeout, decoder_policy: None }
+    }
+
+    pub fn with_decoder_policy(mut self, policy: Option<DecoderPolicy>) -> Self {
+        self.decoder_policy = policy;
+        self
+    }
+
+    /// The historical EFW1 protocol has no stderr end-of-request barrier.
+    /// Use exactly one song per child and wait for both pipes and process
+    /// exit. This works with the existing verified C++/DLL bundle, without
+    /// guessing how asynchronous stderr relates to a persistent request.
+    fn analyze_guarded(&mut self, path: Vec<u8>, cap: usize,
+                       max_patches: Option<usize>, policy: DecoderPolicy) -> Result<NativePatches> {
+        let started = Instant::now();
+        let mut command = Command::new(&self.executable);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::parallel::configure_native_child_command(&mut command);
+        let child = command.spawn().context("Failed to launch guarded native Essentia worker")?;
+        let mut io = ChildIo { child, input: None, output: None, hello_pending: false };
+        crate::resources::register_native_child(io.child.id());
+        crate::parallel::verify_native_child_priority(&io.child)?;
+        crate::resources::record_native_child_priority(&io.child);
+        let mut input = io.child.stdin.take().context("Native worker stdin missing")?;
+        let mut output = io.child.stdout.take().context("Native worker stdout missing")?;
+        let stderr = io.child.stderr.take().context("Native worker stderr missing")?;
+        let (diagnostic_tx, diagnostic_rx) = mpsc::sync_channel(1);
+        let diagnostic_thread = std::thread::spawn(move || {
+            let _ = diagnostic_tx.send(collect_decoder_diagnostics(stderr, policy));
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        let transport_thread = std::thread::spawn(move || {
+            let result = (|| -> Result<NativePatches> {
+                let mut hello = [0u8; 4];
+                output.read_exact(&mut hello).context("Native worker handshake failed")?;
+                if &hello != b"EFW1" { bail!("Native worker protocol mismatch"); }
+                input.write_all(b"REQ1")?;
+                input.write_all(&(path.len() as u32).to_le_bytes())?;
+                input.write_all(&(cap as u32).to_le_bytes())?;
+                input.write_all(&path)?;
+                input.flush()?;
+                // EOF terminates the worker after the sole request.
+                drop(input);
+                let result = read_response(&mut output, max_patches)?;
+                let mut extra = [0u8; 1];
+                if output.read(&mut extra)? != 0 { bail!("Unexpected trailing native response bytes"); }
+                Ok(result)
+            })();
+            let _ = tx.send(result);
+        });
+        let remaining = || self.timeout.saturating_sub(started.elapsed());
+        let result = (|| -> Result<NativePatches> {
+            let mut patches = rx.recv_timeout(remaining())
+                .context("Guarded native worker response deadline or transport failure")??;
+            let diagnostics = diagnostic_rx.recv_timeout(remaining())
+                .context("Guarded native decoder diagnostics deadline or transport failure")??;
+            loop {
+                if let Some(status) = io.child.try_wait()? {
+                    if !status.success() { bail!("Guarded native worker exited unsuccessfully: {status}"); }
+                    break;
+                }
+                if remaining().is_zero() { bail!("Guarded native worker exit deadline exceeded"); }
+                std::thread::sleep(remaining().min(Duration::from_millis(5)));
+            }
+            if policy == DecoderPolicy::Reject && diagnostics.warning_count != 0 {
+                return Err(DecoderRejected(diagnostics).into());
+            }
+            patches.decoder_diagnostics = Some(diagnostics);
+            Ok(patches)
+        })();
+        // On any failure terminate/reap before joining pipe readers.
+        drop(io);
+        let _ = transport_thread.join();
+        let _ = diagnostic_thread.join();
+        result
     }
 
     fn start(&mut self) -> Result<()> {
@@ -213,6 +386,9 @@ impl EssentiaWorker {
         let cap = max_patches.unwrap_or(0);
         if cap > MAX_PATCHES || max_patches == Some(0) {
             bail!("Essentia patch limit must be between 1 and {MAX_PATCHES}, or omitted");
+        }
+        if let Some(policy) = self.decoder_policy {
+            return self.analyze_guarded(path.as_bytes().to_vec(), cap, max_patches, policy);
         }
         self.start()?;
         let mut io = self.child.take().context("Missing Essentia worker")?;
@@ -314,7 +490,7 @@ fn read_response(input: &mut impl Read, requested_cap: Option<usize>) -> Result<
                 }
                 patches.push(patch);
             }
-            Ok(NativePatches { patches, decode_seconds, features_seconds })
+            Ok(NativePatches { patches, decode_seconds, features_seconds, decoder_diagnostics: None })
         }
         _ => bail!("Native worker response status invalid"),
     }
@@ -513,6 +689,42 @@ mod tests {
         assert!(BackendChoice::from_cli("essentia", Some(&target), 900).is_err(),
                 "Changing a bundled DLL must invalidate the entire native backend");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn guarded_diagnostics_count_lines_not_chunks_and_reject_overflow() {
+        let input = b"[ WARNING  ] AudioLoader: avcodec_send_packet error: Invalid data\r\n\
+[ WARNING  ] unrelated\nAudioLoader: Error reading frame: I/O error";
+        let d = collect_decoder_diagnostics(Cursor::new(input), DecoderPolicy::Reject).unwrap();
+        assert_eq!(d.warning_count, 2);
+        assert_eq!(d.stderr_lines, 3);
+        assert!(collect_decoder_diagnostics(Cursor::new(vec![b'x'; 8193]), DecoderPolicy::Accept).is_err());
+    }
+
+    #[test]
+    fn guarded_worker_attributes_late_stderr_and_rejects_before_return() {
+        let Some(exe) = std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return };
+        let mut worker = EssentiaWorker::new(PathBuf::from(&exe))
+            .with_decoder_policy(Some(DecoderPolicy::Reject));
+        let bad = worker.analyze(Path::new("decode-warning.wav"), Some(1)).err().unwrap();
+        assert_eq!(bad.downcast_ref::<DecoderRejected>().unwrap().0.warning_count, 2);
+        let good = worker.analyze(Path::new("good.wav"), Some(1)).unwrap();
+        assert_eq!(good.decoder_diagnostics.unwrap().warning_count, 0);
+        let mut accept = EssentiaWorker::new(PathBuf::from(exe))
+            .with_decoder_policy(Some(DecoderPolicy::Accept));
+        let degraded = accept.analyze(Path::new("decode-warning.wav"), Some(1)).unwrap();
+        assert_eq!(degraded.decoder_diagnostics.unwrap().warning_count, 2);
+        assert_eq!(degraded.patches.len(), 1);
+    }
+
+    #[test]
+    fn guarded_worker_respects_deadline_and_abnormal_exit() {
+        let Some(exe) = std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return };
+        let mut worker = EssentiaWorker::with_timeout(PathBuf::from(exe), Duration::from_secs(2))
+            .with_decoder_policy(Some(DecoderPolicy::Reject));
+        assert!(worker.analyze(Path::new("hang.wav"), None).is_err());
+        assert!(worker.analyze(Path::new("crash.wav"), None).is_err());
+        assert!(worker.analyze(Path::new("good.wav"), None).is_ok());
     }
 
     #[test]
