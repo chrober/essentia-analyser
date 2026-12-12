@@ -10,11 +10,11 @@ similar semantic family nor a successful native DSP test proves that two
 full ONNX pipelines are equivalent. Never rewrite a model key, fabricate a
 producing attempt, or infer transitive compatibility.
 
-This milestone implements a private, versioned review artifact and verifier.
-It is **not** a scanner profile-gate bypass, database migration, release,
-consumer activation, or a decision about any actual library. The current
-scanner, similarity engine and Guidance provider must still enforce exact
-profile identities. No new native binary is needed.
+The review milestone implements a private, versioned review artifact and verifier.
+The scanner now has an explicit, opt-in runtime policy described below. Without
+that policy the exact profile gate is unchanged. No actual compatibility review
+for the library, release, or consumer activation is granted. No new native
+worker binary is needed.
 
 ## Evidence and bounds
 
@@ -143,14 +143,65 @@ complete version-1 recipe or deployment provenance. Inspect that evidence
 before any admission, do not invent/backfill unknown provenance.
 A narrower or additional paired validation may be required.
 
-Next, implement a shared enforceable source/target admission policy using
-a trusted reviewed decision, with actual producing attempts, source guard,
-scope evaluation and explicit opt-in. The scanner must not infer a grant
-from the aggregate report or from same-family fingerprints. Similarity and
-Guidance readers must support the same exact directional contract before
-publishing mixed-profile generations. Do not integrate into unrelated
-Lyrion host infrastructure here. Improvement-specific reanalysis remains
-an independent selection and execution policy.
+## Explicit scanner runtime policy (v1)
+
+The review verifier can compile an independently trusted approved review into
+a private runtime policy using its existing verify command plus:
+
+    --policy-output new-runtime-policy.json
+
+Both Genre87 and MoodTheme56 must be explicitly reviewed. The compiler
+rechecks the actual cohort DBs, manifest, sources and review pin, writes a new
+file exclusively, and prints its exact file SHA-256. Keep the approved review,
+evidence inputs and policy digest in the authorized private workflow. A raw
+review or compact verification stdout is not a scanner policy.
+
+Use the actual reviewed target scanner and native worker with the exact
+reviewed model files, decoder policy, threads and preprocessing flags. Append:
+
+    --admission-policy new-runtime-policy.json --admission-policy-sha256 <trusted-policy-sha256> --dry-run
+
+Remove --dry-run only after reviewing the counts and authorizing the mixed
+exact-key library. The actual running scanner executable hash must match
+the reviewed target, so a new runtime-capable build must be included in
+the paired validation. A policy from the older validation executable
+cannot be reused merely because its model keys match.
+
+The scanner requires schema v4, a source-root scan (filesystem or manifest),
+and both exact requested heads. It rejects unrelated stored fingerprints,
+mismatched stored model metadata, wrong target executable/recipe/native
+deployment/platform, invalid policy schema, digest or scope. The policy
+cannot be combined with explicit reanalysis, embeddings, Bliss-mapped keys,
+move reconciliation or missing cleanup in v1. This keeps maintenance and
+replacement authorization independent until their combined semantics are
+tested. The exact gate is unchanged without a policy.
+
+For each track with a reviewed source key, both requested heads must
+belong to the same successful producing attempt, with valid direct or
+relocated identity chain, exact source recipe/build/model metadata, current
+stat and complete matching guard diagnostics. Later failed observations,
+unknown provenance, mixed or incomplete source heads, changed files, recovery
+and unapproved scope are withheld. The scanner independently hashes eligible
+current source bytes and rechecks their stat. It does not merely trust
+stored timestamps or the review cohort digest. On success no inference,
+vector rewrite, key alias or synthetic success attempt is performed.
+
+The JSON summary adds semantic_admission with the policy SHA-256,
+admitted_tracks and withheld_tracks. Admitted is a subset of up_to_date;
+withheld is a subset of retained_unverified. Withheld tracks are not
+scheduled for replacement, and a completed scan with withheld tracks has
+a nonzero CLI exit and completed_with_errors terminal. Normal target-key
+incremental behavior and new-track analysis continue. A writable run
+records the policy digest in run settings; no actual producing attempt
+is modified. Dry-run is read-only. Source hashing can incur significant
+NAS I/O; no claim of an atomic filesystem snapshot or whole-library
+verification in a bounded scan. Use one writer and stable source root.
+
+Similarity and Guidance readers must support this same directional
+contract before publishing mixed-profile generations. They are intentionally
+not changed here. Improvement-specific reanalysis remains a separate
+selection and execution policy. There is still no actual approved policy
+for the existing private library.
 
 CI tests use synthetic SQLite cohorts and small byte fixtures, including
 positive explicit per-head review, pending/rejected decisions, re-pinned

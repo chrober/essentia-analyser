@@ -11,6 +11,7 @@ mod track_reconciliation;
 mod features;
 mod scan_history;
 mod profile_identity;
+mod semantic_admission;
 mod improvement_plan;
 mod scan_progress;
 mod scan_events;
@@ -152,6 +153,12 @@ enum Action {
         /// Reuse exact-byte moved/renamed tracks with verified producing provenance (opt-in).
         #[arg(long, requires = "source_root", conflicts_with_all = ["bliss_db", "tracks_file", "exclude", "only_track", "reanalyse"])]
         reconcile_moved: bool,
+        /// Explicit reviewed directional runtime policy (private JSON, opt-in).
+        #[arg(long, requires_all = ["admission_policy_sha256", "source_root"], conflicts_with_all = ["bliss_db", "library_root", "reanalyse", "allow_profile_migration", "embedding_dir", "reconcile_moved", "remove_missing"])]
+        admission_policy: Option<PathBuf>,
+        /// Independently trusted SHA-256 of the compiled runtime policy.
+        #[arg(long, requires = "admission_policy")]
+        admission_policy_sha256: Option<String>,
         /// Private directory of opaque, versioned 1280D song embedding JSON exports.
         /// Available only for explicit manifests and never in dry-run.
         #[arg(long, requires = "tracks_file")]
@@ -518,7 +525,7 @@ fn main() -> Result<()> {
             }
         }
         Action::ScanFeatures {
-            bliss_db, tracks_file, exclude, remove_missing, reconcile_moved, embedding_dir, db, models_dir, registry, models, library_root,
+            bliss_db, tracks_file, exclude, remove_missing, reconcile_moved, admission_policy, admission_policy_sha256, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming,
             priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
@@ -551,6 +558,7 @@ fn main() -> Result<()> {
             let mut summary = features::scan(features::ScanOptions {
                 bliss_db: bliss_db.as_deref(), tracks_file: tracks_file.as_deref(),
                 excludes: &exclude, remove_missing, reconcile_moved,
+                admission_policy:admission_policy.as_deref(),admission_policy_sha256:admission_policy_sha256.as_deref(),
                 embedding_dir: embedding_dir.as_deref(),
                 db: &db, models_dir: &models_dir,
                 registry: registry.as_deref(), models: &models,
@@ -577,9 +585,10 @@ fn main() -> Result<()> {
             }
             if result["failures"].as_u64().unwrap_or(0) > 0
                 || result["missing_files"].as_u64().unwrap_or(0) > 0
+                || result["semantic_admission"]["withheld_tracks"].as_u64().unwrap_or(0)>0
             {
                 progress.terminal_event("completed_with_errors");
-                bail!("Feature scan completed with failed or unavailable songs");
+                bail!("Feature scan completed with failed, unavailable or withheld incompatible songs");
             }
             progress.terminal_event("completed");
             Ok(())
@@ -756,6 +765,22 @@ mod manifest_cli_tests {
         let mut args = base.to_vec();
         args.extend(["--reanalyse","automatic"]);
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn runtime_admission_requires_policy_and_pin_and_separate_maintenance() {
+        let base=["essentia-analyser","scan-features","--source-root","music","--db","features.db"];
+        assert!(matches!(Cli::try_parse_from(base).unwrap().action,Action::ScanFeatures{admission_policy:None,..}));
+        let mut args=base.to_vec();args.extend(["--admission-policy","policy.json"]);
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.extend(["--admission-policy-sha256","hash","--dry-run"]);
+        assert!(matches!(Cli::try_parse_from(&args).unwrap().action,Action::ScanFeatures{admission_policy:Some(_),dry_run:true,..}));
+        for flag in ["--reconcile-moved","--remove-missing"] {
+            let mut conflict=args.clone();conflict.push(flag);
+            assert!(Cli::try_parse_from(&conflict).is_err());
+        }
+        let mut conflict=args.clone();conflict.extend(["--reanalyse","all"]);
+        assert!(Cli::try_parse_from(&conflict).is_err());
     }
 
     #[test]

@@ -57,17 +57,19 @@ fn table_exists(conn:&Connection,name:&str)->Result<bool> {
         [name],|r|r.get(0))?)
 }
 
-fn load_old(conn:&Connection)->Result<BTreeMap<String,Vec<Head>>> {
+fn load_heads(conn:&Connection,track:Option<&str>)->Result<BTreeMap<String,Vec<Head>>> {
     let mut result:BTreeMap<String,Vec<Head>>=BTreeMap::new();
-    let mut stmt=conn.prepare("SELECT t.track_file,t.model_id,t.model_key,t.audio_sha256,
+    let filter=if track.is_some(){" WHERE t.track_file=?1"}else{""};
+    let mut stmt=conn.prepare(&format!("SELECT t.track_file,t.model_id,t.model_key,t.audio_sha256,
         s.file_size,s.modified_ns,l.attempt_id,a.track_file,a.outcome,a.audio_sha256,
         a.file_size,a.modified_ns,t.patches_analyzed,a.patches_analyzed,a.sample_rate,r.model_keys_json
         FROM feature_tracks t
         LEFT JOIN feature_track_state s ON s.track_file=t.track_file AND s.model_id=t.model_id AND s.model_key=t.model_key
         LEFT JOIN feature_attempt_links l ON l.track_file=t.track_file AND l.model_id=t.model_id
         LEFT JOIN analysis_attempts a ON a.attempt_id=l.attempt_id
-        LEFT JOIN analysis_runs r ON r.run_id=a.run_id ORDER BY t.track_file,t.model_id")?;
-    let rows=stmt.query_map([],|r| Ok((r.get::<_,String>(0)?,Head{
+        LEFT JOIN analysis_runs r ON r.run_id=a.run_id{filter} ORDER BY t.track_file,t.model_id"))?;
+    let bind:Vec<&str>=track.into_iter().collect();
+    let rows=stmt.query_map(rusqlite::params_from_iter(bind),|r| Ok((r.get::<_,String>(0)?,Head{
         id:r.get(1)?,key:r.get(2)?,hash:r.get(3)?,size:r.get(4)?,modified:r.get(5)?,
         attempt:r.get(6)?,origin:r.get(7)?,outcome:r.get(8)?,origin_hash:r.get(9)?,
         origin_size:r.get(10)?,origin_modified:r.get(11)?,patches:r.get(12)?,
@@ -114,6 +116,18 @@ fn prior(conn:&Connection, track:&str, h:&Head)->Result<Option<Option<i64>>> {
         }
     }
     Ok((path==track && Some(ns)==h.modified).then_some(previous))
+}
+
+/// Shared proof of direct or relocated producing-attempt identity for the
+/// selected active heads. Does not itself authorize cross-profile reuse.
+pub(crate) fn verified_links(conn:&Connection,track:&str,ids:&[&str])->Result<bool>{
+    let rows=load_heads(conn,Some(track))?;
+    let Some(heads)=rows.get(track) else{return Ok(false)};
+    for id in ids {
+        let Some(h)=heads.iter().find(|h|h.id==*id) else{return Ok(false)};
+        if prior(conn,track,h)?.is_none(){return Ok(false)}
+    }
+    Ok(true)
 }
 
 fn clean_side_records(conn:&Connection, track:&str)->Result<bool> {
@@ -194,7 +208,7 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
     let root_real=fs::canonicalize(root).context("Cannot resolve reconciliation root")?;
     if tracks.is_empty() || !root_real.is_dir() {bail!("Reconciliation requires complete nonempty discovery")}
     let catalogue:BTreeSet<&str>=tracks.iter().map(String::as_str).collect();
-    let old=load_old(conn)?;
+    let old=load_heads(conn,None)?;
     let occupied=occupied_keys(conn)?;
     let mut absent:BTreeMap<String,Vec<String>>=BTreeMap::new();
     let mut sizes=BTreeSet::new();

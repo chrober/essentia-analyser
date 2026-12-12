@@ -8,7 +8,7 @@ from contextlib import closing
 import sqlite3
 
 from test_compare_profile_parity_evidence import fixture
-from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main
+from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main, compile_runtime_policy
 
 
 class AdmissionReview(unittest.TestCase):
@@ -157,6 +157,29 @@ class AdmissionReview(unittest.TestCase):
             self.review.write_bytes(raw)
             with self.assertRaises(ValueError):
                 verify(self.review, hashlib.sha256(raw).hexdigest(), *self.inputs)
+
+    def test_runtime_policy_compiler_requires_both_heads_and_exclusive_output(self):
+        decision = self.approved()
+        pin = self.write(decision)
+        policy = compile_runtime_policy(self.review, pin, *self.inputs)
+        self.assertEqual(policy['schema'], 'essentia-runtime-admission-policy-v1')
+        self.assertEqual(policy['review_sha256'], pin)
+        self.assertEqual(policy['source'], decision['binding']['evidence']['baseline'])
+        self.assertEqual(policy['target'], decision['binding']['evidence']['candidate'])
+        self.assertEqual(policy['scopes'], {'genre': ORDINARY, 'moodtheme': OBSERVED})
+        self.assertEqual(policy['observed_content'], decision['binding']['observed_content'])
+        out = self.root / 'policy.json'
+        args = ['verify', '--baseline', str(self.baseline), '--candidate', str(self.candidate),
+                '--manifest', str(self.manifest), '--source-root', str(self.music),
+                '--review', str(self.review), '--expected-review-sha256', pin, '--policy-output', str(out)]
+        self.assertEqual(main(args), 0)
+        self.assertEqual(json.loads(out.read_text(encoding='utf-8')), policy)
+        before = out.read_bytes()
+        self.assertEqual(main(args), 1)
+        self.assertEqual(before, out.read_bytes())
+        decision['scope_by_head']['genre'] = None
+        with self.assertRaisesRegex(ValueError, 'both genre and moodtheme'):
+            compile_runtime_policy(self.review, self.write(decision), *self.inputs)
 
     def test_cli_writes_new_pending_template_only_outside_audio_root(self):
         args = ['prepare', '--baseline', str(self.baseline), '--candidate', str(self.candidate),
