@@ -665,6 +665,7 @@ pub struct ScanSummary {
     decoder_rejected: usize,
     decoder_warned_accepted: usize,
     limit_reached: bool,
+    cancelled: bool,
     elapsed_seconds: f64,
     model_sessions_initialized: bool,
     experimental_results: bool,
@@ -871,6 +872,7 @@ fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Re
             progress.event_phase("validating_manifest");
             progress.phase(format_args!("MANIFEST: validating {} source paths", tracks.len()));
             for (index, track) in tracks.iter().enumerate() {
+                progress.check_cancel()?;
                 progress.update(format_args!("MANIFEST: {}/{} paths checked", index, tracks.len()), false, true);
                 progress.event_manifest(index,tracks.len(),false);
                 let path = crate::batch::source_path(track, None, Some(root))?;
@@ -1047,6 +1049,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "threads": options.threads,
         "requested_priority": options.requested_priority,
         "console_progress": progress.mode().name(),
+        "cooperative_cancel_enabled":progress.has_cancel(),
         "max_new": options.max_new,
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
@@ -1220,7 +1223,7 @@ fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Inst
         selection_skipped: summary.selection_skipped, warned: summary.decoder_warned_accepted,
         failed: summary.failures, missing: summary.missing_files,
         decoder_rejected: summary.decoder_rejected, workers: summary.workers,
-        limit_reached: summary.limit_reached,
+        limit_reached: summary.limit_reached, cancelled:summary.cancelled,
     };
     progress.event_counters(counts,force);
     if !progress.status_mode() { return; }
@@ -1240,6 +1243,7 @@ fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Inst
 
 pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
     let started = Instant::now();
+    progress.check_cancel()?;
     if options.threads == 0 || options.max_new == Some(0) || options.max_errors == 0 {
         bail!("--threads, --max-new and --max-errors must be positive");
     }
@@ -1265,9 +1269,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
         check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)?;
     }
+    progress.check_cancel()?;
     progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
     let tracks = selected_tracks(&options, progress)?;
+    progress.check_cancel()?;
     progress.phase(format_args!("SCAN: {} selected tracks; {}",
         tracks.len(), if options.dry_run { "read-only preview" } else { "incremental scan" }));
     let cpu_cap = crate::parallel::available_worker_capacity();
@@ -1296,7 +1302,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         workers: if options.dry_run { 0 } else { 1 },
         bliss_tracks: tracks.len(),
         checked: 0, up_to_date: 0, retained_failed: 0, retained_unverified: 0, selection_skipped: 0, pending: 0, analyzed: 0,
-        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
+        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None,
@@ -1304,6 +1310,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
     for track in tracks {
+        if progress.poll_cancel(){summary.cancelled=true;break;}
         // Bound attempted songs, not just successful writes. A broken ONNX
         // configuration cannot silently traverse the entire source library.
         if options.max_new.is_some_and(|max| summary.pending >= max) {
@@ -1352,6 +1359,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             )).transpose()?.unwrap_or(IncrementalDecision::Analyze);
             if count_retained(&mut summary, decision) { continue; }
         }
+        if progress.poll_cancel(){summary.cancelled=true;break;}
         summary.pending += 1;
         if options.dry_run {
             if let Some(mode) = options.reanalyse {
@@ -1458,11 +1466,12 @@ fn save_completion(
     progress: &mut ScanProgress,
     started: Instant,
 ) -> Result<()> {
-    let (job, result) = if progress.status_mode() || progress.has_events() {
+    let (job, result) = if progress.status_mode() || progress.has_events() || progress.has_cancel() {
         loop {
             match rx.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(value) => break value,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if progress.poll_cancel(){summary.cancelled=true;}
                     scan_status(progress, summary, started, false, false);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1557,7 +1566,7 @@ fn scan_parallel(
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: pool_size, bliss_tracks: tracks.len(),
         checked: 0, up_to_date: 0, retained_failed: 0, retained_unverified: 0, selection_skipped: 0, pending: 0, analyzed: 0,
-        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
+        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None,
@@ -1573,6 +1582,9 @@ fn scan_parallel(
     let active_analyses = Arc::new(AtomicUsize::new(0));
     let peak_active_analyses = Arc::new(AtomicUsize::new(0));
     let aborted = std::thread::scope(|scope| -> Result<bool> {
+        // Own the sender inside the scope body. On an early error, drop it
+        // before scoped-thread joining; idle workers must not wait forever.
+        let task_tx=task_tx;
         for _ in 0..pool_size {
             let rx = Arc::clone(&task_rx);
             let tx = result_tx.clone();
@@ -1625,6 +1637,7 @@ fn scan_parallel(
         let mut in_flight = 0usize;
         let mut stopped_for_errors = false;
         for track in tracks {
+            if progress.poll_cancel(){summary.cancelled=true;break;}
             // max-new counts attempted tracks, not only successful writes.
             if options.max_new.is_some_and(|max| summary.pending >= max) {
                 summary.limit_reached = true;
@@ -1676,6 +1689,7 @@ fn scan_parallel(
                     progress, started,
                 )?;
                 in_flight -= 1;
+                if progress.poll_cancel(){summary.cancelled=true;break;}
                 if summary.failures > failures_before {
                     // Stop dispatching new songs on the first inference or
                     // storage failure. Drain existing work to avoid starting
@@ -1694,7 +1708,8 @@ fn scan_parallel(
                     break;
                 }
             }
-            if stopped_for_errors {
+            if progress.poll_cancel(){summary.cancelled=true;}
+            if stopped_for_errors || summary.cancelled {
                 break;
             }
             task_tx.send(FeatureJob { track, path, state })
@@ -1721,7 +1736,7 @@ fn scan_parallel(
     summary.diagnostics = Some(diagnostics);
     scan_status(progress, &summary, started, false, true);
     progress.finish();
-    if aborted {
+    if aborted && !summary.cancelled {
         bail!(
             "Feature scan stopped after {} errors (limit {}). Analyzed={}, attempted={}",
             summary.failures + summary.missing_files, options.max_errors,
