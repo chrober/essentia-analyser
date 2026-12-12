@@ -1,4 +1,5 @@
 import json
+import hashlib
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -12,7 +13,7 @@ from compare_profile_parity_evidence import compare, digest, HEADS, PIPELINE, NA
 
 
 # Use actual table/column names and v3 run recipe layout; no production data.
-def fixture(path, candidate=False, drift=None):
+def fixture(path, candidate=False, drift=None, review_sources=None, all_warned=False):
     with closing(sqlite3.connect(path)) as c, c:
         c.executescript('''
         PRAGMA user_version=3;
@@ -35,6 +36,8 @@ def fixture(path, candidate=False, drift=None):
         worker='b'*64 if candidate else 'a'*64
         deployment='d'*64 if candidate else 'c'*64
         pre='experimental-streaming' if candidate else 'experimental-buffered'
+        if review_sources is not None:
+            pre='experimental-essentia-cpp-dsp-v1-decoder-guard-accept-' + ('patch-stream-v1-unvalidated' if candidate else 'v1-unvalidated')
         order,keys={},{}
         for head,(_,dims) in HEADS.items():
             labels=sorted(['label-'+str(i) for i in range(dims-1)]+['Äther'])
@@ -63,16 +66,20 @@ def fixture(path, candidate=False, drift=None):
                   (json.dumps(keys),json.dumps(settings),'1'*64 if candidate else '2'*64))
         for attempt,track in enumerate(['clean.mp3','warned.mp3'],1):
             audio=('3' if attempt==1 else '4')*64
+            size=100
+            if review_sources is not None:
+                size=len(review_sources[track])
+                audio=hashlib.sha256(review_sources[track]).hexdigest()
             if drift=='source': audio='5'*64
             patches=2051 if attempt==2 else 4
             if drift=='patches': patches+=1
-            warning=int(attempt==2)
+            warning=int(attempt==2 or all_warned)
             diagnostics=dict(policy='accept',warning_count=warning,stderr_lines=warning,
                              warning_messages=['invalid packet'] if warning else [],other_stderr_messages=[])
             if drift=='recovery': diagnostics['recovery']={'method':'example'}
             if drift=='capture' and warning: diagnostics['warning_messages']=[]
             c.execute('INSERT INTO analysis_attempts VALUES (?,?,?,?,?,?,?,?,?,?)',
-                      (attempt,1,track,'success',audio,100,42,patches,16000,json.dumps(diagnostics)))
+                      (attempt,1,track,'success',audio,size,42,patches,16000,json.dumps(diagnostics)))
             for head,(cap,dims) in HEADS.items():
                 vector=struct.pack('<'+'f'*dims,*([0.25]*dims))
                 if drift=='score' and head=='genre' and attempt==1:
@@ -82,7 +89,7 @@ def fixture(path, candidate=False, drift=None):
                 c.execute('INSERT INTO feature_tracks VALUES (?,?,?,?,?,?,?)',
                           (track,head,cap,keys[head],audio,vector,patches))
                 c.execute('INSERT INTO feature_track_state VALUES (?,?,?,?,?)',
-                          (track,head,keys[head],100,42))
+                          (track,head,keys[head],size,42))
                 c.execute('INSERT INTO feature_attempt_links VALUES (?,?,?)',
                           (track,head,99 if drift=='link' else attempt))
         if drift=='extra_attempt':

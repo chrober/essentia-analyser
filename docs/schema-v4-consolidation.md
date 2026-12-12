@@ -36,7 +36,7 @@ schema version is independent of those contracts.
 Shared library maintenance orchestrates reconciliation before missing-file
 cleanup for both sequential/parallel execution and dry-run. Discovery,
 source-path validation, exact matching and cleanup are separately testable.
-No semantic profile admission or improvement reanalysis is introduced here.
+No runtime semantic profile admission or improvement reanalysis is introduced by this migration. The separate [semantic compatibility review contract](semantic-compatibility-admission.md) does not modify schema v4.
 
 ## Migrate the current private database
 

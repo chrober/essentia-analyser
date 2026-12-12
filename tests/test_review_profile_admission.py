@@ -1,0 +1,175 @@
+import copy
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import closing
+import sqlite3
+
+from test_compare_profile_parity_evidence import fixture
+from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main
+
+
+class AdmissionReview(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.music = self.root / 'cohort'
+        self.music.mkdir()
+        self.audio = {'clean.mp3': b'ordinary audio fixture', 'warned.mp3': b'long warned fixture'}
+        for key, data in self.audio.items():
+            (self.music / key).write_bytes(data)
+        self.manifest = self.root / 'tracks.txt'
+        self.manifest.write_text('clean.mp3\nwarned.mp3\n', encoding='utf-8')
+        self.baseline, self.candidate = self.root / 'old.db', self.root / 'new.db'
+        self.review = self.root / 'review.json'
+        fixture(self.baseline, review_sources=self.audio)
+        fixture(self.candidate, True, review_sources=self.audio)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @property
+    def inputs(self):
+        return self.baseline, self.candidate, self.manifest, self.music
+
+    def approved(self):
+        template = prepare(*self.inputs)
+        template.update(decision='approved', reviewer='Synthetic test reviewer',
+                        rationale='Test contract only; fixture is not real audio evidence.',
+                        limitations='No production admission. No universal equivalence.')
+        template['scope_by_head']['genre'] = dict(kind=ORDINARY, rationale='Explicit test extrapolation')
+        template['scope_by_head']['moodtheme'] = dict(kind=OBSERVED, rationale='Exact observed content only')
+        return template
+
+    def write(self, decision):
+        self.review.write_text(json.dumps(decision, ensure_ascii=False), encoding='utf-8')
+        return hashlib.sha256(self.review.read_bytes()).hexdigest()
+
+    def check(self, decision):
+        return verify(self.review, self.write(decision), *self.inputs)
+
+    def test_explicit_review_binds_exact_pair_and_preserves_every_input(self):
+        inputs = [self.baseline, self.candidate, self.manifest, *self.music.iterdir()]
+        before = [p.read_bytes() for p in inputs]
+        decision = self.approved()
+        self.assertEqual(decision['binding']['distinct_ordinary_clean_content'], 1)
+        self.assertEqual(len(decision['binding']['observed_content']), 2)
+        self.assertTrue(decision['binding']['source_audio_rehashed'])
+        self.assertFalse(decision['binding']['evidence']['source_audio_rehashed'])
+        result = self.check(decision)
+        self.assertEqual(result['status'], 'REVIEWED_DECISION_VERIFIED')
+        self.assertFalse(result['admission_granted'])
+        self.assertFalse(result['runtime_activation'])
+        for head in ('genre', 'moodtheme'):
+            self.assertEqual(result['heads'][head]['source_model_key'],
+                             decision['binding']['evidence']['baseline']['identity']['keys'][head])
+            self.assertEqual(result['heads'][head]['target_model_key'],
+                             decision['binding']['evidence']['candidate']['identity']['keys'][head])
+        self.assertEqual(result['heads']['genre']['scope'], ORDINARY)
+        self.assertEqual(result['heads']['moodtheme']['scope'], OBSERVED)
+        self.assertEqual(before, [p.read_bytes() for p in inputs])
+        self.assertNotIn('clean.mp3', json.dumps(decision))
+        self.assertNotIn('warned.mp3', json.dumps(decision))
+
+    def test_pending_rejected_unknown_scope_empty_review_refused(self):
+        pending = prepare(*self.inputs)
+        self.assertEqual(pending['decision'], 'pending')
+        self.assertEqual(pending['scope_by_head'], {'genre': None, 'moodtheme': None})
+        approved = self.approved()
+        cases = [pending]
+        for field, value in [('decision', 'rejected'), ('reviewer', ''),
+                             ('rationale', ' '), ('limitations', ''), ('schema', 'v99')]:
+            cases.append(dict(approved, **{field: value}))
+        cases.append(dict(approved, unexpected=True))
+        cases.append(dict(approved, scope_by_head={'genre': None, 'moodtheme': None}))
+        cases.append(dict(approved, scope_by_head={'genre': {'kind': 'anything', 'rationale': 'no'},
+                                                   'moodtheme': None}))
+        for case in cases:
+            with self.subTest(case=case.get('decision')):
+                with self.assertRaises(ValueError):
+                    self.check(case)
+
+    def test_trust_pin_is_not_derived_from_untrusted_file(self):
+        decision = self.approved()
+        original_pin = self.write(decision)
+        decision['reviewer'] = 'Changed assertion'
+        self.write(decision)
+        with self.assertRaisesRegex(ValueError, 'trusted SHA-256 pin'):
+            verify(self.review, original_pin, *self.inputs)
+        with self.assertRaises(ValueError):
+            verify(self.review, '', *self.inputs)
+
+    def test_recomputed_evidence_rejects_re_pinned_tampering(self):
+        decision = self.approved()
+        for field in ('direction', 'evidence_sha256', 'source_audio_rehashed',
+                      'observed_content', 'scope_contract'):
+            modified = copy.deepcopy(decision)
+            modified['binding'][field] = 'tampered'
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'binding differs'):
+                self.check(modified)
+        modified = copy.deepcopy(decision)
+        modified['binding']['evidence']['candidate']['identity']['keys']['genre'] = '0'*64
+        with self.assertRaisesRegex(ValueError, 'binding differs'):
+            self.check(modified)
+
+    def test_mutated_source_even_same_size_refused(self):
+        decision = self.approved()
+        (self.music / 'clean.mp3').write_bytes(b'x' * len(self.audio['clean.mp3']))
+        # Windows can detect an unsettled write via the before/handle stat
+        # check instead of the subsequent digest comparison. Either is a
+        # fail-closed rejection of the changed source; never weaken the guard.
+        with self.assertRaisesRegex(ValueError, 'audio hash differs|Source changed (before|during|after) hash'):
+            self.check(decision)
+
+    def test_changed_cohort_database_and_reverse_direction_refused(self):
+        decision = self.approved()
+        with self.assertRaisesRegex(ValueError, 'directional transition'):
+            prepare(self.candidate, self.baseline, self.manifest, self.music)
+        with closing(sqlite3.connect(self.candidate)) as c, c:
+            c.execute("UPDATE feature_tracks SET scores_f32_le=zeroblob(348) WHERE model_id='genre'")
+        with self.assertRaisesRegex(ValueError, 'Exact parity required'):
+            self.check(decision)
+
+    def test_ordinary_scope_needs_clean_ordinary_evidence(self):
+        self.baseline.unlink()
+        self.candidate.unlink()
+        fixture(self.baseline, review_sources=self.audio, all_warned=True)
+        fixture(self.candidate, True, review_sources=self.audio, all_warned=True)
+        decision = self.approved()
+        self.assertEqual(decision['binding']['distinct_ordinary_clean_content'], 0)
+        with self.assertRaisesRegex(ValueError, 'No ordinary clean'):
+            self.check(decision)
+        decision['scope_by_head']['genre']['kind'] = OBSERVED
+        self.assertEqual(self.check(decision)['heads']['genre']['scope'], OBSERVED)
+
+    def test_unknown_preprocessing_is_not_reviewable(self):
+        self.baseline.unlink()
+        self.candidate.unlink()
+        fixture(self.baseline)
+        fixture(self.candidate, True)
+        with self.assertRaisesRegex(ValueError, 'Unknown/unguarded preprocessing'):
+            prepare(*self.inputs)
+
+    def test_duplicate_json_fields_and_nonfinite_numbers_refused(self):
+        for raw in (b'{"schema":"one","schema":"two"}', b'{"value":NaN}'):
+            self.review.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                verify(self.review, hashlib.sha256(raw).hexdigest(), *self.inputs)
+
+    def test_cli_writes_new_pending_template_only_outside_audio_root(self):
+        args = ['prepare', '--baseline', str(self.baseline), '--candidate', str(self.candidate),
+                '--manifest', str(self.manifest), '--source-root', str(self.music)]
+        self.assertEqual(main(args + ['--output', str(self.review)]), 0)
+        before = self.review.read_bytes()
+        self.assertEqual(json.loads(before)['decision'], 'pending')
+        self.assertEqual(main(args + ['--output', str(self.review)]), 1)
+        self.assertEqual(before, self.review.read_bytes())
+        forbidden = self.music / 'review.json'
+        self.assertEqual(main(args + ['--output', str(forbidden)]), 1)
+        self.assertFalse(forbidden.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

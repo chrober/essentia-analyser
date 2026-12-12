@@ -1,12 +1,12 @@
 # Exact profile compatibility evidence (pre-admission)
 
-This milestone adds a read-only evidence tool, not compatibility admission.
+This is the read-only paired evidence contract, not runtime compatibility admission. The [separate semantic compatibility review](semantic-compatibility-admission.md) builds on this contract.
 The exact model_key remains the storage and reader gate. No schema changes,
 canonical aliases, automatic migration or reanalysis.
 
 ## Workflow
 
-Produce two fresh, isolated v3 feature sidecars with the same explicit
+Produce two fresh, isolated v3/v4 feature sidecars with the same explicit
 bounded test cohort, source files, model content, original inference-label
 order, threads and decoder policy, using the old and new analysis recipes.
 Do not use the running full-library scan or its database as an input.
@@ -54,14 +54,15 @@ the original build/validation reports must be verified separately.
 - An actually modified audio stream, model, label order, decoder policy,
   or feature mathematics is not automatically equivalent.
 
-The future reviewable admission contract must bind exact source/target
-keys, recipes, per-head scope, platform, evidence digest, diagnostic
-classes and limitations. Evidence may be insufficient; unreviewed same
-family or transitive aliasing never authorizes reuse. Keep the actual
-producing keys and attempts, including for newly recovered tracks.
-Admission needs an explicit shared consumer contract and tests for the
-standalone similarity engine and Guidance provider before mixed exact
-keys can be read. Existing exact-key-only consumers remain unchanged.
-A scanner improvement cannot itself authorize a migration or consumer
-compatibility. First qualify representative evidence, then implement
-explicit admission and targeted reanalysis as separate milestones.
+The [directional review contract](semantic-compatibility-admission.md) now
+binds exact source/target keys, recipes, per-head scope, platform, evidence
+digest, diagnostic classes and limitations. Evidence may be insufficient;
+unreviewed same-family or transitive aliasing never authorizes reuse.
+The review verifier re-extracts paired evidence from both cohort sidecars
+and independently hashes the original audio. Its output is a verified review
+decision, not a runtime grant. Actual producing keys and attempts are retained.
+
+A separate shared consumer enforcement milestone is required before mixed
+exact keys can be used. Existing exact-key-only consumers and scanner profile
+gates remain unchanged. No actual compatibility decision for the existing
+library is issued here, and targeted reanalysis remains separate.
