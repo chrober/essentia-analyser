@@ -47,6 +47,11 @@ impl DecoderPolicy {
     }
 }
 
+pub fn is_pcm_stream_preprocessing(preprocessing: &str) -> bool {
+    [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
+        .any(|policy| policy.pcm_stream_preprocessing() == preprocessing)
+}
+
 pub fn guarded_policy(preprocessing: &str) -> Option<DecoderPolicy> {
     if preprocessing == RECOVERY_PREPROCESSING { return Some(DecoderPolicy::Accept); }
     [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
