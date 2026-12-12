@@ -15,7 +15,7 @@ one successful producing attempt per track, complete diagnostics and
 version-1 recipes. Close/checkpoint both SQLite databases.
 
 ```powershell
-python scripts/compare_profile_parity_evidence.py --baseline old.db --candidate new.db
+python scripts/compare_profile_parity_evidence.py --baseline old.db --candidate new.db --manifest tracks.txt
 ```
 
 The verifier reconstructs exact keys and recipe hashes using the existing
@@ -27,8 +27,8 @@ native build hashes and preprocessing markers are reported rather than
 normalized into equivalence. Mixed recipes, unknown history, changed model
 content, incomplete diagnostics, partial heads, failed attempts, and
 different cohorts are rejected. The output contains aggregate counts,
-head-specific drift and the exact baseline/candidate identities and
-database hashes. It does not disclose track paths or audio hashes.
+head-specific drift and the exact baseline/candidate identities, manifest digest and
+database hashes. Both cohorts must match the independent exact-key manifest, so shared omissions are rejected. It does not disclose track paths or audio hashes.
 The tool bounds each sidecar to 256 MiB and each cohort to 512 tracks.
 It opens both databases read-only and refuses SQLite companion files.
 The databases must be independently closed, stable test snapshots.
