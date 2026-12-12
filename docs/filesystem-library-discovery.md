@@ -76,12 +76,9 @@ Existing -Run/-Resume and output-directory checks remain.
 
 ## Remaining work
 
-Read-only comparison of old and new catalogue keys, exact-byte move/rename
-reconciliation with original producing-attempt provenance, and explicit
-retirement policy are separate work. Semantic profile admission and
-improvement-specific reanalysis remain separate from catalogue discovery.
-No native DSP or ONNX model changes are required for filesystem discovery.
-
+Semantic profile admission and improvement-specific reanalysis remain
+separate from catalogue maintenance. No native DSP or ONNX model changes
+are required for filesystem discovery or exact-byte moves.
 
 ## Explicit removal of missing files
 
@@ -155,6 +152,8 @@ scanner writers deliberately reject unknown tables. Existing external
 consumers which assume identical active/producing paths must be updated
 before publishing such a sidecar. The fresh-cohort parity and cancellation
 test tools intentionally still require directly produced rows.
+Each proposed relocation is checked again for source absence and destination
+stability before commit. This is not an atomic filesystem snapshot.
 Reconciliation and cleanup are separate transactions; a later failure
 does not undo a completed reconciliation. Back up the DB and use a stable
 mounted root with one writer. No source audio is modified. No semantic

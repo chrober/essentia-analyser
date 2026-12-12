@@ -2036,6 +2036,22 @@ mod tests {
         std::fs::write(&old,b"original bytes").unwrap();
         let state=crate::batch::file_stat(&old).unwrap();
         let mut report=fake_report();
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy};
+        let backend=BackendChoice::Essentia {
+            executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
+            deployment_sha256: None, timeout_seconds:900, decoder_policy:Some(DecoderPolicy::Accept),
+            container_recovery:false,patch_streaming:false,pcm_streaming:false,
+        };
+        report.preprocessing_version=backend.preprocessing();
+        for c in report.classifications.values_mut() {
+            let labels:Vec<_>=c.scores.keys().cloned().collect();
+            c.model_key=storage::model_key_for(&c.embedding_model,&c.classification_model,
+                &c.models_sha256,report.preprocessing_version,c.aggregation,&labels,false).unwrap();
+        }
+        report.decoder_diagnostics=Some(DecoderDiagnostics{
+            warning_count:1,stderr_lines:1,warning_messages:vec!["original warning".into()],
+            ..DecoderDiagnostics::new(DecoderPolicy::Accept)
+        });
         report.audio_sha256=sha256_file(&old).unwrap();
         let profiles=test_profiles(&report);
         let db=temp.path().join("features.db");
@@ -2073,6 +2089,8 @@ mod tests {
             FROM feature_tracks t JOIN feature_attempt_links l USING(track_file,model_id)
             WHERE t.model_id='genre'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
         assert_eq!(original,new);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_diagnostics WHERE track_file='new.flac' AND status='accepted' AND warning_count=1",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_messages WHERE track_file='new.flac' AND warning_messages_json='[\"original warning\"]'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         assert_eq!(incremental_decision(&conn,"new.flac",&profiles,
             crate::batch::file_stat(&music.join("new.flac")).unwrap(),None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
         std::fs::rename(music.join("new.flac"),music.join("again.flac")).unwrap();

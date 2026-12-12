@@ -234,6 +234,7 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
             candidates.entry(hash).or_default().push(Candidate{key:key.clone(),state,proof});
         }
     }
+    let mut matched_sources=Vec::new();
     for (hash,new) in candidates {
         progress.check_cancel()?;
         let owners=&absent[&hash];
@@ -243,7 +244,7 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
             continue;
         }
         let old_key=&owners[0];
-        let candidate=&new[0];
+        let candidate=new.into_iter().next().expect("unique candidate");
         let heads=&old[old_key];
         let exact:BTreeMap<String,String>=heads.iter().map(|h|(h.id.clone(),h.key.clone())).collect();
         let same=heads.iter().all(|h|h.hash==hash && h.size==Some(candidate.state.0)
@@ -276,9 +277,18 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
         report.planned.insert(candidate.key.clone(),candidate.state);
         report.protected.insert(old_key.clone());
         progress.detail(format_args!("RECONCILE {old_key} -> {}",candidate.key));
+        matched_sources.push((old_key.clone(),candidate));
     }
-    // A changed source after this per-file verification remains a normal
-    // incremental scan concern, not proof of an atomic filesystem snapshot.
+    // Recheck all proposed moves close to commit, not just when each move
+    // was staged. No claim of an atomic filesystem snapshot.
+    for (old_key,candidate) in &matched_sources {
+        progress.check_cancel()?;
+        if !missing_cleanup::confirmed_missing(&root_real,old_key)? {
+            bail!("Old source reappeared during reconciliation");
+        }
+        library_discovery::checked_path(&root_real,&candidate.key)?;
+        candidate.proof.verify_still_current(Some(candidate.state))?;
+    }
     progress.check_cancel()?;
     if fs::canonicalize(root)?!=root_real {bail!("Music root changed during reconciliation")}
     Ok(report)
