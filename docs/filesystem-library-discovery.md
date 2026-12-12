@@ -87,7 +87,7 @@ Add `--remove-missing` to an unrestricted filesystem scan. With
 dry-run it removes active feature rows for confirmed missing paths,
 including all model heads and associated state, decoder messages and
 active producing-attempt links. Historical runs, attempts, previously
-retired vectors, model metadata and legacy mood tables remain untouched.
+retired vectors and model metadata remain untouched.
 Removed active vectors themselves are **not archived**; back up the
 database first, particularly if you intend to reuse moved/renamed tracks.
 
@@ -139,7 +139,7 @@ are not asserted to have known producing provenance. Case-only Windows
 renames are conservatively retained, not reconciled, when the old path
 still resolves.
 
-For each matched head, a lazy additive schema-v3
+For each matched head, a required schema-v4
 `feature_identity_reconciliations` row records the original producing
 attempt, model key, exact hash, previous/current path and stat, and previous
 relocation ID. The original attempt, run, vectors, model keys and analysis
@@ -147,8 +147,7 @@ timestamps are unchanged. Current feature/state/diagnostic/link rows move
 transactionally. Repeated moves extend the chain; the updated audit verifies
 it from original producing path/stat to current identity. No analysis
 attempt is fabricated. A fresh actual analysis uses its own attempt.
-The schema addition is created only on the first successful move; older
-scanner writers deliberately reject unknown tables. Existing external
+Schema v4 creates this table at database initialization or explicit v3 migration. Existing external
 consumers which assume identical active/producing paths must be updated
 before publishing such a sidecar. The fresh-cohort parity and cancellation
 test tools intentionally still require directly produced rows.

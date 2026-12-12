@@ -80,6 +80,9 @@ class GuidanceAudit(unittest.TestCase):
                     UPDATE feature_track_state SET track_file='b',modified_ns=51 WHERE track_file='a';
                     UPDATE feature_attempt_links SET track_file='b' WHERE track_file='a';""")
             s.close()
+            with sqlite3.connect(side) as s:
+                s.execute('PRAGMA user_version=4')
+            s.close()
             r=module.audit(side,bliss)
             self.assertEqual(r['both_heads_matching_producing_attempt'],1)
             self.assertEqual(r['heads']['genre']['reconciled_producing_attempt_tracks'],1)

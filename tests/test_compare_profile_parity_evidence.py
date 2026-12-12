@@ -117,6 +117,12 @@ class Tests(unittest.TestCase):
         self.assertNotIn('clean.mp3',json.dumps(report))
         self.assertNotIn('warned.mp3',json.dumps(report))
 
+    def test_v4_cohort_preserves_v3_evidence_contract(self):
+        fixture(self.new,True)
+        with closing(sqlite3.connect(self.new)) as conn, conn:
+            conn.execute('PRAGMA user_version=4')
+        self.assertEqual(compare(self.old,self.new,self.manifest)['status'],'EXACT_ON_COHORT')
+
     def test_score_drift(self):
         fixture(self.new,True,'score')
         report=compare(self.old,self.new,self.manifest)
