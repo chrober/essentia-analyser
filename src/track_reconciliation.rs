@@ -189,12 +189,14 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
     let occupied=occupied_keys(conn)?;
     let mut absent:BTreeMap<String,Vec<String>>=BTreeMap::new();
     let mut sizes=BTreeSet::new();
-    let mut verified_absent=BTreeSet::new();
     progress.event_phase("reconciling_tracks");
     for (key,heads) in &old {
         progress.check_cancel()?;
         if catalogue.contains(key.as_str()) || !missing_cleanup::confirmed_missing(&root_real,key)? {continue}
-        verified_absent.insert(key.clone());
+        if heads.iter().any(|h|h.size.is_none_or(|v|v<=0) || h.hash.len()!=64 || !h.hash.bytes().all(|b|b.is_ascii_hexdigit())) {
+            report.protected.insert(key.clone());
+            report.retained_unverified_tracks+=1;
+        }
         // Count all absent hash owners, including ones whose provenance is
         // inadequate. They must not be used to resolve an ambiguous match.
         for h in heads {

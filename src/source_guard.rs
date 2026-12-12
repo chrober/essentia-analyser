@@ -89,6 +89,8 @@ impl SourceEvidence {
         })
     }
 
+    pub(crate) fn sha256(&self) -> &str { &self.before_sha256 }
+
     /// Validate the analyser's already-computed post-decode source hash.
     pub(crate) fn finish(&self, post_decode_sha256: &str) -> Result<()> {
         if post_decode_sha256 != self.before_sha256 {

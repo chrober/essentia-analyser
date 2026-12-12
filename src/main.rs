@@ -6,6 +6,7 @@ mod engine;
 mod batch;
 mod library_discovery;
 mod missing_cleanup;
+mod track_reconciliation;
 mod features;
 mod scan_history;
 mod profile_identity;
@@ -152,6 +153,9 @@ enum Action {
         /// Remove confirmed missing paths from active feature storage after full filesystem discovery (opt-in).
         #[arg(long, requires = "source_root", conflicts_with_all = ["bliss_db", "tracks_file", "exclude", "only_track"])]
         remove_missing: bool,
+        /// Reuse exact-byte moved/renamed tracks with verified producing provenance (opt-in).
+        #[arg(long, requires = "source_root", conflicts_with_all = ["bliss_db", "tracks_file", "exclude", "only_track", "reanalyse"])]
+        reconcile_moved: bool,
         /// Private directory of opaque, versioned 1280D song embedding JSON exports.
         /// Available only for explicit manifests and never in dry-run.
         #[arg(long, requires = "tracks_file")]
@@ -571,7 +575,7 @@ fn main() -> Result<()> {
             }
         }
         Action::ScanFeatures {
-            bliss_db, tracks_file, exclude, remove_missing, embedding_dir, db, models_dir, registry, models, library_root,
+            bliss_db, tracks_file, exclude, remove_missing, reconcile_moved, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming,
             priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
@@ -603,7 +607,7 @@ fn main() -> Result<()> {
             )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?.with_pcm_streaming(native_pcm_streaming)?;
             let mut summary = features::scan(features::ScanOptions {
                 bliss_db: bliss_db.as_deref(), tracks_file: tracks_file.as_deref(),
-                excludes: &exclude, remove_missing,
+                excludes: &exclude, remove_missing, reconcile_moved,
                 embedding_dir: embedding_dir.as_deref(),
                 db: &db, models_dir: &models_dir,
                 registry: registry.as_deref(), models: &models,
@@ -827,6 +831,20 @@ mod manifest_cli_tests {
         let mut args = base.to_vec();
         args.extend(["--reanalyse","automatic"]);
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn move_reconciliation_is_explicit_and_unrestricted() {
+        let base=["essentia-analyser","scan-features","--source-root","music","--db","features.db"];
+        assert!(matches!(Cli::try_parse_from(base).unwrap().action,Action::ScanFeatures{reconcile_moved:false,..}));
+        let mut args=base.to_vec();
+        args.extend(["--reconcile-moved","--remove-missing","--dry-run"]);
+        assert!(matches!(Cli::try_parse_from(&args).unwrap().action,Action::ScanFeatures{reconcile_moved:true,remove_missing:true,dry_run:true,..}));
+        for extra in [vec!["--bliss-db","bliss.db"],vec!["--tracks-file","tracks.txt"],vec!["--exclude","Artist"],vec!["--only-track","a.mp3"],vec!["--reanalyse","all"]] {
+            let mut conflicting=args.clone();
+            conflicting.extend(extra);
+            assert!(Cli::try_parse_from(conflicting).is_err());
+        }
     }
 
     #[test]
