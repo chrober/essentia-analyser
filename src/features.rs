@@ -12,6 +12,7 @@ use std::{
 
 use crate::{ffmpeg_pcm_mono_16k, preprocess, sha256_file, storage, Timing};
 use crate::essentia_worker::{BackendChoice, EssentiaWorker};
+use crate::scan_progress::ScanProgress;
 
 const PREPROCESSING: &str = crate::audio_decode::RUST_PREPROCESSING;
 const AGGREGATION: &str = "arithmetic_mean_of_per_patch_sigmoid_scores";
@@ -854,7 +855,7 @@ fn read_track_manifest(path: &Path) -> Result<Vec<String>> {
     Ok(tracks)
 }
 
-fn selected_tracks(options: &ScanOptions<'_>) -> Result<Vec<String>> {
+fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Vec<String>> {
     let mut tracks = match (options.bliss_db, options.tracks_file) {
         (Some(db), None) => storage::bliss_files(db)?,
         (None, Some(manifest)) => {
@@ -867,7 +868,9 @@ fn selected_tracks(options: &ScanOptions<'_>) -> Result<Vec<String>> {
             let tracks = read_track_manifest(manifest)?;
             // Deny any existing symlink that escapes the permitted local audio root.
             // Unavailable files are handled by the scanner's usual missing-file policy.
-            for track in &tracks {
+            progress.phase(format_args!("MANIFEST: validating {} source paths", tracks.len()));
+            for (index, track) in tracks.iter().enumerate() {
+                progress.update(format_args!("MANIFEST: {}/{} paths checked", index, tracks.len()), false, true);
                 let path = crate::batch::source_path(track, None, Some(root))?;
                 if let Ok(resolved) = std::fs::canonicalize(&path) {
                     if !resolved.starts_with(&root_real) {
@@ -875,6 +878,8 @@ fn selected_tracks(options: &ScanOptions<'_>) -> Result<Vec<String>> {
                     }
                 }
             }
+            progress.update(format_args!("MANIFEST: {}/{} paths checked", tracks.len(), tracks.len()), true, true);
+            progress.finish();
             tracks
         }
         _ => bail!("Specify exactly one of --bliss-db and --tracks-file"),
@@ -985,7 +990,7 @@ fn check_profile_gate(
     Ok(())
 }
 
-fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profile]) -> Result<i64> {
+fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profile], progress: &ScanProgress) -> Result<i64> {
     let keys = profiles.iter().map(|p| (p.descriptor.id.clone(),p.model_key.clone())).collect();
     let timeout = match &options.backend {
         BackendChoice::Essentia { timeout_seconds, .. } => Some(*timeout_seconds),
@@ -1010,6 +1015,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "workers": options.workers,
         "threads": options.threads,
         "requested_priority": options.requested_priority,
+        "console_progress": progress.mode().name(),
         "max_new": options.max_new,
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
@@ -1174,7 +1180,23 @@ fn record_scan_failure(
     Ok(rejected)
 }
 
-pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
+fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Instant, dry_run: bool, force: bool) {
+    if !progress.status_mode() { return; }
+    let elapsed = started.elapsed().as_secs();
+    let retained = summary.up_to_date + summary.retained_failed + summary.retained_unverified;
+    let errors = summary.failures + summary.missing_files;
+    let stage = if dry_run { "Preview" } else { "Scan" };
+    // This denominator is the enumerated cohort, NOT the number of analyses
+    // still required. Lazy scanning deliberately avoids an expensive pre-pass.
+    progress.update(format_args!(
+        "{stage} {:02}:{:02}:{:02} {}/{} checked; {} ok; {} selected; {} kept; {} warn; {} err",
+        elapsed / 3600, (elapsed / 60) % 60, elapsed % 60,
+        summary.checked, summary.bliss_tracks, summary.analyzed, summary.pending,
+        retained, summary.decoder_warned_accepted, errors,
+    ), force, false);
+}
+
+pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
     let started = Instant::now();
     if options.threads == 0 || options.max_new == Some(0) || options.max_errors == 0 {
         bail!("--threads, --max-new and --max-errors must be positive");
@@ -1193,13 +1215,17 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
             }
         }
     }
+    progress.phase(format_args!("SCAN: verifying model profiles"));
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
     // Cheap database-only check before NAS manifest path validation.
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
         check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)?;
     }
-    let tracks = selected_tracks(&options)?;
+    progress.phase(format_args!("SCAN: selecting source tracks"));
+    let tracks = selected_tracks(&options, progress)?;
+    progress.phase(format_args!("SCAN: {} selected tracks; {}",
+        tracks.len(), if options.dry_run { "read-only preview" } else { "incremental scan" }));
     let cpu_cap = crate::parallel::available_worker_capacity();
     if !options.dry_run && (options.workers == 0 || options.workers > cpu_cap) {
         bail!("Worker count must be within 1..={cpu_cap} logical CPUs available to this process");
@@ -1208,7 +1234,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         bail!("Parallel analysis requires --threads 1 to avoid ONNX oversubscription");
     }
     if options.workers > 1 && !options.dry_run {
-        return scan_parallel(options, profiles, tracks, started);
+        return scan_parallel(options, profiles, tracks, started, progress);
     }
     let mut conn = if options.dry_run {
         storage::open_readonly_scan_db(options.db)?
@@ -1218,7 +1244,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
     let run_id = if options.dry_run { None } else {
         let db = conn.as_ref().expect("writable database");
         check_profile_gate(db,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
-        Some(start_history(db, &options, &profiles)?)
+        Some(start_history(db, &options, &profiles, progress)?)
     };
     let mut engine = None;
     let mut summary = ScanSummary {
@@ -1244,6 +1270,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                 summary.analyzed, summary.pending);
         }
         summary.checked += 1;
+        scan_status(progress, &summary, started, options.dry_run, false);
         if !select_reanalysis(conn.as_ref(), &track, &profiles, options.reanalyse)? {
             summary.selection_skipped += 1;
             continue;
@@ -1257,7 +1284,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"mapping_failed",None,Some(&e))?;
                 }
                 summary.failures += 1;
-                eprintln!("MAPPING ERROR {track}: {e:#}");
+                progress.message(format_args!("MAPPING ERROR {track}: {e:#}"));
                 continue;
             }
         };
@@ -1268,7 +1295,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"source_unavailable",None,Some(&error))?;
                 }
                 summary.missing_files += 1;
-                eprintln!("SOURCE UNAVAILABLE {}: {error:#}", path.display());
+                progress.message(format_args!("SOURCE UNAVAILABLE {}: {error:#}", path.display()));
                 continue;
             }
         };
@@ -1281,7 +1308,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         summary.pending += 1;
         if options.dry_run {
             if let Some(mode) = options.reanalyse {
-                eprintln!("REANALYSIS CANDIDATE {track}: {mode}");
+                progress.message(format_args!("REANALYSIS CANDIDATE {track}: {mode}"));
             }
             continue;
         }
@@ -1297,7 +1324,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                 Err(error) => {
                     record_failed_attempt(conn.as_mut().unwrap(),run_id.unwrap(),&track,state,"analysis_failed",&error)?;
                     summary.failures += 1;
-                    eprintln!("ANALYSIS FAILED {track}: {error:#}");
+                    progress.message(format_args!("ANALYSIS FAILED {track}: {error:#}"));
                     continue;
                 }
             };
@@ -1325,13 +1352,17 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                 if let Some(d) = diagnostics.filter(|d| d.stderr_lines > 0) {
                     if d.warning_count > 0 {
                         summary.decoder_warned_accepted += 1;
-                        eprintln!("DECODER WARNINGS ACCEPTED {track}: {}{}", d.warning_count, d.console_messages());
+                        if progress.detailed() {
+                            progress.detail(format_args!("DECODER WARNINGS ACCEPTED {track}: {}{}", d.warning_count, d.console_messages()));
+                        }
                     } else {
-                        eprintln!("NATIVE STDERR {track}: {} line(s){}", d.stderr_lines, d.console_messages());
+                        if progress.detailed() {
+                            progress.detail(format_args!("NATIVE STDERR {track}: {} line(s){}", d.stderr_lines, d.console_messages()));
+                        }
                     }
                 }
                 summary.analyzed += 1;
-                eprintln!("ANALYZED {} ({}/{})", track, summary.analyzed, summary.pending);
+                progress.detail(format_args!("ANALYZED {} ({}/{})", track, summary.analyzed, summary.pending));
             }
             Err(error) => {
                 if record_scan_failure(conn.as_mut().expect("writable feature database"),
@@ -1339,11 +1370,13 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                     summary.decoder_rejected += 1;
                 }
                 summary.failures += 1;
-                eprintln!("ANALYSIS FAILED {track}: {error:#}");
+                progress.message(format_args!("ANALYSIS FAILED {track}: {error:#}"));
             }
         }
     }
     summary.elapsed_seconds = started.elapsed().as_secs_f64();
+    scan_status(progress, &summary, started, options.dry_run, true);
+    progress.finish();
     Ok(summary)
 }
 
@@ -1374,8 +1407,24 @@ fn save_completion(
     diagnostics: &mut ScanDiagnostics,
     monitor: &mut crate::resources::ResourceMonitor,
     policy: CompletionPolicy<'_>,
+    progress: &mut ScanProgress,
+    started: Instant,
 ) -> Result<()> {
-    let (job, result) = rx.recv().context("All feature workers exited before returning results")?;
+    let (job, result) = if progress.status_mode() {
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(value) => break value,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    scan_status(progress, summary, started, false, false);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("All feature workers exited before returning results");
+                }
+            }
+        }
+    } else {
+        rx.recv().context("All feature workers exited before returning results")?
+    };
     match result {
         Ok((report, embedding, evidence)) => match evidence
             .verify_still_current(Some(job.state))
@@ -1388,23 +1437,27 @@ fn save_completion(
                 if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0) {
                     if d.warning_count > 0 {
                         summary.decoder_warned_accepted += 1;
-                        eprintln!("DECODER WARNINGS ACCEPTED {}: {}{}", job.track, d.warning_count, d.console_messages());
+                        if progress.detailed() {
+                            progress.detail(format_args!("DECODER WARNINGS ACCEPTED {}: {}{}", job.track, d.warning_count, d.console_messages()));
+                        }
                     } else {
-                        eprintln!("NATIVE STDERR {}: {} line(s){}", job.track, d.stderr_lines, d.console_messages());
+                        if progress.detailed() {
+                            progress.detail(format_args!("NATIVE STDERR {}: {} line(s){}", job.track, d.stderr_lines, d.console_messages()));
+                        }
                     }
                 }
                 summary.analyzed += 1;
                 if let Some(max) = policy.expected {
-                    eprintln!("ANALYZED {} ({}/{})", job.track, summary.analyzed, max);
+                    progress.detail(format_args!("ANALYZED {} ({}/{})", job.track, summary.analyzed, max));
                 } else {
-                    eprintln!("ANALYZED {} (completed={}, attempted={})",
-                        job.track, summary.analyzed, summary.pending);
+                    progress.detail(format_args!("ANALYZED {} (completed={}, attempted={})",
+                        job.track, summary.analyzed, summary.pending));
                 }
             }
             Err(err) => {
                 record_failed_attempt(conn,policy.run_id,&job.track,job.state,"storage_failed",&err)?;
                 summary.failures += 1;
-                eprintln!("STORAGE FAILED {}: {err:#}", job.track);
+                progress.message(format_args!("STORAGE FAILED {}: {err:#}", job.track));
             }
         },
         Err(err) => {
@@ -1412,12 +1465,13 @@ fn save_completion(
                 summary.decoder_rejected += 1;
             }
             summary.failures += 1;
-            eprintln!("ANALYSIS FAILED {}: {err:#}", job.track);
+            progress.message(format_args!("ANALYSIS FAILED {}: {err:#}", job.track));
         }
     }
     if let Some(load) = monitor.sample() {
         diagnostics.sample(load);
     }
+    scan_status(progress, summary, started, false, false);
     Ok(())
 }
 
@@ -1429,12 +1483,13 @@ fn scan_parallel(
     profiles: Vec<Profile>,
     tracks: Vec<String>,
     started: Instant,
+    progress: &mut ScanProgress,
 ) -> Result<ScanSummary> {
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut conn = storage::open_scan_db(options.db)?;
     check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
-    let run_id = start_history(&conn,&options,&profiles)?;
+    let run_id = start_history(&conn,&options,&profiles,progress)?;
     // Scan capacity is fixed at startup, independent of the number of
     // remaining songs or temporarily idle workers.
     let pool_size = options.workers.min(tracks.len()).max(1);
@@ -1529,6 +1584,7 @@ fn scan_parallel(
                 break;
             }
             summary.checked += 1;
+            scan_status(progress, &summary, started, false, false);
             if !select_reanalysis(Some(&conn), &track, &profiles, options.reanalyse)? {
                 summary.selection_skipped += 1;
                 continue;
@@ -1540,7 +1596,7 @@ fn scan_parallel(
                 Err(err) => {
                     crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;
                     summary.failures += 1;
-                    eprintln!("MAPPING ERROR {track}: {err:#}");
+                    progress.message(format_args!("MAPPING ERROR {track}: {err:#}"));
                     continue;
                 }
             };
@@ -1549,7 +1605,7 @@ fn scan_parallel(
                 Err(err) => {
                     crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;
                     summary.missing_files += 1;
-                    eprintln!("SOURCE UNAVAILABLE {}: {err:#}", path.display());
+                    progress.message(format_args!("SOURCE UNAVAILABLE {}: {err:#}", path.display()));
                     continue;
                 }
             };
@@ -1566,6 +1622,7 @@ fn scan_parallel(
                 save_completion(
                     &result_rx, &mut conn, &mut summary, &mut diagnostics,
                     &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles, run_id },
+                    progress, started,
                 )?;
                 in_flight -= 1;
                 if summary.failures > failures_before {
@@ -1576,6 +1633,7 @@ fn scan_parallel(
                         save_completion(
                             &result_rx, &mut conn, &mut summary, &mut diagnostics,
                             &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles, run_id },
+                    progress, started,
                         )?;
                         in_flight -= 1;
                     }
@@ -1601,6 +1659,7 @@ fn scan_parallel(
             save_completion(
                 &result_rx, &mut conn, &mut summary, &mut diagnostics,
                 &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles, run_id },
+                    progress, started,
             )?;
             in_flight -= 1;
         }
@@ -1609,6 +1668,8 @@ fn scan_parallel(
     diagnostics.peak_active_analyses = peak_active_analyses.load(Ordering::SeqCst);
     summary.elapsed_seconds = started.elapsed().as_secs_f64();
     summary.diagnostics = Some(diagnostics);
+    scan_status(progress, &summary, started, false, true);
+    progress.finish();
     if aborted {
         bail!(
             "Feature scan stopped after {} errors (limit {}). Analyzed={}, attempted={}",
@@ -1647,15 +1708,15 @@ mod tests {
             reanalyse: None, allow_profile_migration: false, requested_priority: None,
         };
         // Missing audio is a scanner-stage error, not silently lost in the manifest.
-        assert_eq!(selected_tracks(&options).unwrap(),
+        assert_eq!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).unwrap(),
             vec!["Artist/one.flac", "Artist/missing.flac"]);
         options.only_track = Some("Artist/one.flac");
-        assert_eq!(selected_tracks(&options).unwrap(), vec!["Artist/one.flac"]);
+        assert_eq!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).unwrap(), vec!["Artist/one.flac"]);
         options.only_track = Some("Artist/not-selected.flac");
-        assert!(selected_tracks(&options).is_err());
+        assert!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).is_err());
         options.only_track = None;
         options.library_root = Some("/wrong");
-        assert!(selected_tracks(&options).is_err());
+        assert!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1684,7 +1745,7 @@ mod tests {
             backend: BackendChoice::Rust,
             reanalyse: None, allow_profile_migration: false, requested_priority: None,
         };
-        assert!(selected_tracks(&options).is_err());
+        assert!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

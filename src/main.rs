@@ -6,6 +6,7 @@ mod engine;
 mod batch;
 mod features;
 mod scan_history;
+mod scan_progress;
 mod song_embedding;
 mod essentia_worker;
 mod feature_lookup;
@@ -181,6 +182,10 @@ enum Action {
         /// Also applies to native Essentia children through CreateProcess flags.
         #[arg(long, value_parser = ["normal", "below-normal", "above-normal"])]
         priority: Option<String>,
+        /// Console progress only: detailed per-track logs, compact status, or errors only.
+        /// Does not alter SQLite diagnostics, feature identity or stdout summary.
+        #[arg(long, value_enum, default_value = "detailed")]
+        progress: scan_progress::ProgressMode,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -475,7 +480,7 @@ fn main() -> Result<()> {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
-            priority, dry_run, json,
+            priority, progress, dry_run, json,
         } => {
             if tracks_file.is_some() && library_root.is_some() {
                 bail!("--library-root is only supported with --bliss-db");
@@ -487,6 +492,11 @@ fn main() -> Result<()> {
             let mut priority_report = parallel::configure_scan_priority(
                 priority.as_deref(), is_auto, dry_run,
             )?;
+            // The unguarded legacy worker inherits stderr. Do not attempt
+            // to redraw an inline status over uncontrolled native messages.
+            let inline = audio_backend != "essentia" || decoder_warning_policy.is_some();
+            let mut progress = scan_progress::ScanProgress::new(progress, inline);
+            progress.phase(format_args!("SCAN: verifying audio backend"));
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
             )?.with_decoder_policy(decoder_warning_policy.as_deref())?;
@@ -501,7 +511,8 @@ fn main() -> Result<()> {
                 reanalyse: reanalyse.as_deref(), allow_profile_migration, requested_priority: priority.as_deref(),
                 max_new, max_errors, threads, workers: worker_count,
                 dry_run, backend,
-            })?;
+            }, &mut progress)?;
+            progress.finish();
             priority_report.collect_native_workers();
             summary.set_priority_diagnostics(priority_report);
             if json {
@@ -627,6 +638,23 @@ mod manifest_cli_tests {
             "--db", "features.db",
         ]).unwrap();
         assert!(matches!(cli.action, Action::ScanFeatures { workers, .. } if workers == "1"));
+    }
+
+    #[test]
+    fn feature_progress_modes_are_explicit_and_detailed_is_default() {
+        use crate::scan_progress::ProgressMode;
+        let base = ["essentia-analyser","scan-features","--bliss-db","catalog.db","--db","features.db"];
+        let cli = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { progress: ProgressMode::Detailed, .. }));
+        for (name, expected) in [("detailed",ProgressMode::Detailed),("status",ProgressMode::Status),("quiet",ProgressMode::Quiet)] {
+            let mut args = base.to_vec();
+            args.extend(["--progress",name,"--json"]);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.action, Action::ScanFeatures { progress, json: true, .. } if progress == expected));
+        }
+        let mut args = base.to_vec();
+        args.extend(["--progress","invalid"]);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]
