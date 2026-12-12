@@ -993,13 +993,41 @@ fn check_profile_gate(
     Ok(())
 }
 
+fn profile_identities(profiles: &[Profile], preprocessing: &str) -> Result<BTreeMap<String,crate::profile_identity::Identity>> {
+    profiles.iter().map(|p| {
+        let identity=crate::profile_identity::identity(&p.descriptor.embedding_model,
+            &p.descriptor.classification_model,&p.hashes,preprocessing,
+            p.descriptor.output_type.aggregation(),&p.labels,false)?;
+        if identity.exact_model_key!=p.model_key { bail!("Profile identity mismatch"); }
+        Ok((p.descriptor.id.clone(),identity))
+    }).collect()
+}
+
+/// Read-only comparison before scheduling analysis. Does not grant migration.
+pub fn compare_profiles(db:&Path, models_dir:&Path, registry:Option<&Path>, models:&str,
+    backend:&BackendChoice) -> Result<serde_json::Value> {
+    let mut profiles=load_profiles(models_dir,registry,models)?;
+    retarget_profiles(&mut profiles,backend)?;
+    let identities=profile_identities(&profiles,backend.preprocessing())?;
+    let conn=storage::open_readonly_scan_db(db)?.context("Existing feature sidecar required")?;
+    let comparison=crate::profile_identity::compare(&conn,&identities)?;
+    Ok(serde_json::json!({"contract_version":1,"requested_profiles":identities,
+        "stored_profiles":comparison,"automatic_migration":false}))
+}
+
 fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profile], progress: &ScanProgress) -> Result<i64> {
     let keys = profiles.iter().map(|p| (p.descriptor.id.clone(),p.model_key.clone())).collect();
     let timeout = match &options.backend {
         BackendChoice::Essentia { timeout_seconds, .. } => Some(*timeout_seconds),
         BackendChoice::Rust => None,
     };
+    let identities=profile_identities(profiles,options.backend.preprocessing())?;
+    let recipe=crate::profile_identity::recipe(&identities,
+        profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
+        options.threads,vec![])?;
     let settings = serde_json::json!({
+        "analysis_recipe": recipe,
+        "profile_identities": identities,
         "preprocessing_version": options.backend.preprocessing(),
         "decoder_warning_policy": crate::essentia_worker::guarded_policy(options.backend.preprocessing()).map(|p| p.name()),
         "model_profiles": profiles.iter().map(|p| serde_json::json!({

@@ -6,6 +6,7 @@ mod engine;
 mod batch;
 mod features;
 mod scan_history;
+mod profile_identity;
 mod scan_progress;
 mod scan_events;
 mod diagnostic_inventory;
@@ -217,6 +218,23 @@ enum Action {
         include_experimental: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Compare requested analysis identities to existing exact feature profiles, read-only.
+    ProfileReport {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long,default_value="models")]
+        models_dir: PathBuf,
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        #[arg(long,default_value="moodtheme,genre")]
+        models: String,
+        #[arg(long,default_value="rust",value_parser=["rust","essentia"])]
+        audio_backend: String,
+        #[arg(long)]
+        essentia_worker: Option<PathBuf>,
+        #[arg(long,value_parser=["reject","accept"])]
+        decoder_warning_policy: Option<String>,
     },
     /// Read-only diagnostic inventory from existing feature/attempt records.
     DiagnosticReport {
@@ -575,6 +593,11 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Action::ProfileReport { db,models_dir,registry,models,audio_backend,essentia_worker,decoder_warning_policy } => {
+            let backend=essentia_worker::BackendChoice::from_cli(&audio_backend,essentia_worker.as_deref(),900)?
+                .with_decoder_policy(decoder_warning_policy.as_deref())?;
+            println!("{}",serde_json::to_string_pretty(&features::compare_profiles(&db,&models_dir,registry.as_deref(),&models,&backend)?)?);
         }
         Action::DiagnosticReport { db, include_tracks, json } => {
             let report = diagnostic_inventory::inspect(&db, include_tracks)?;
