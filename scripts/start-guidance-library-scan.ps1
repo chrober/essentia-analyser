@@ -8,6 +8,10 @@ param(
     [Parameter(Mandatory=$true)][string]$MusicRoot,
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$Workers = 'auto',
+    [ValidateSet('accept','reject')][string]$DecoderWarningPolicy = 'accept',
+    [ValidateSet('detailed','status','quiet')][string]$Progress = 'detailed',
+    [ValidateSet('normal','below-normal','above-normal')][string]$Priority = 'below-normal',
+    [switch]$ProgressEvents,
     [ValidateRange(1,100000)][int]$MaxErrors = 5,
     [ValidateRange(0,1000000)][int]$MaxNew = 0,
     [switch]$Run,
@@ -66,12 +70,14 @@ if (Test-Path -LiteralPath $Db) {
 # Scanner owns worker startup and dependency manifest checks. Help is read-only.
 $helpText = (& $Analyser scan-features --help | Out-String)
 if ($LASTEXITCODE -ne 0) { throw 'Analyser CLI smoke failed' }
-foreach ($flag in @('--bliss-db','--source-root','--models-dir','--essentia-worker','--workers','--priority','--max-errors','--json')) {
+foreach ($flag in @('--bliss-db','--source-root','--models-dir','--essentia-worker','--workers','--priority','--max-errors','--decoder-warning-policy','--progress','--progress-events','--reanalyse','--allow-profile-migration','--json')) {
     if (-not $helpText.Contains($flag)) { throw "Incompatible analyser: missing $flag" }
 }
 Write-Host "=== VERIFIED LOCAL PREREQUISITES ==="
 Write-Host "Target: $Db"
 Write-Host "Heads: genre,moodtheme; backend: original Essentia; workers: $Workers"
+Write-Host "Decoder: $DecoderWarningPolicy; progress: $Progress; priority: $Priority"
+Write-Host "Incremental only: no reanalysis or profile migration authorized"
 Write-Host "Analyser SHA-256: $((Get-FileHash -LiteralPath $Analyser -Algorithm SHA256).Hash)"
 Write-Host "Worker SHA-256: $((Get-FileHash -LiteralPath $Worker -Algorithm SHA256).Hash)"
 if (-not $Run) {
@@ -90,11 +96,17 @@ try {
         '--models-dir',$ModelsDir,'--models','genre,moodtheme',
         '--source-root',$MusicRoot,'--audio-backend','essentia',
         '--essentia-worker',$Worker,'--workers',$Workers,'--threads','1',
-        '--priority','below-normal','--max-errors',"$MaxErrors",'--json'
+        '--priority',$Priority,'--max-errors',"$MaxErrors",'--json',
+        '--decoder-warning-policy',$DecoderWarningPolicy,'--progress',$Progress
     )
     if ($MaxNew -gt 0) { $arguments += @('--max-new',"$MaxNew") }
     $stamp = [Guid]::NewGuid().ToString('N')
     $log = Join-Path $OutputDirectory "scan-$stamp.json"
+    if ($ProgressEvents) {
+        $events = Join-Path $OutputDirectory "scan-$stamp.jsonl"
+        $arguments += @('--progress-events', $events)
+        Write-Host "Private scan events: $events"
+    }
     & $Analyser @arguments | Tee-Object -FilePath $log
     $scanExit = $LASTEXITCODE
     Write-Host "Private scan summary: $log"
