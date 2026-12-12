@@ -471,7 +471,7 @@ pub fn parity_output(
     }))
 }
 
-/// Versioned model-independent scores; never changes the legacy mood_tracks table.
+/// Versioned model-independent scores.
 pub fn persist(
     db_path: &Path, track_key: &str, report: &FeatureReport,
     state: Option<(i64, i64)>,
@@ -2195,8 +2195,8 @@ mod tests {
         let mut conn = storage::open_scan_db(&db).unwrap();
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         persist_into(&mut conn,"unknown.mp3",&report,None).unwrap();
-        // Simulate the existing v3 database before this branch.
-        conn.execute_batch("DROP TABLE feature_retired_tracks; DROP TABLE feature_attempt_links;
+        // Simulate the existing v3 database before history was introduced.
+        conn.execute_batch("PRAGMA user_version=3; DROP TABLE feature_identity_reconciliations; DROP TABLE feature_retired_tracks; DROP TABLE feature_attempt_links;
             DROP TABLE analysis_attempts; DROP TABLE analysis_runs;").unwrap();
         drop(conn);
         let ro = storage::open_readonly_scan_db(&db).unwrap().unwrap();
@@ -2221,6 +2221,8 @@ mod tests {
         assert!(!select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("incompatible")).unwrap());
         assert!(!crate::scan_history::has_history(&ro).unwrap());
         drop(ro);
+        assert!(storage::open_scan_db(&db).is_err());
+        storage::migrate_db(&db,false).unwrap();
         let conn = storage::open_scan_db(&db).unwrap();
         assert!(crate::scan_history::has_history(&conn).unwrap());
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),4);
@@ -2411,37 +2413,22 @@ mod tests {
     }
 
     #[test]
-    fn generic_storage_preserves_legacy_rows_and_other_models() {
+    fn generic_storage_preserves_other_models() {
         let db = std::env::temp_dir().join(format!(
             "essentia-analyser-feature-test-{}-{}.db", std::process::id(),
             std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
         ));
-        let legacy = crate::Report {
-            schema_version: 1, preprocessing_version: PREPROCESSING,
-            classification_model: "mood.onnx",
-            embedding_model: "encoder.onnx",
-            audio_path: "song.flac".to_owned(),
-            audio_sha256: "c".repeat(64),
-            models_sha256: BTreeMap::from([("mood.onnx".to_owned(), "b".repeat(64))]),
-            sample_rate: 16000, patches_analyzed: 5, threads: 1,
-            aggregation: AGGREGATION, validated_against_essentia: false,
-            timings: Timing { decode_seconds: 0.0, features_seconds: 0.0,
-                hash_seconds: 0.0, model_load_seconds: 0.0, inference_seconds: 0.0, total_seconds: 0.0 },
-            scores: (0..56).map(|i| (format!("label{i:03}"), 0.1)).collect(),
-        };
         let key = "Artist/Album/song.flac";
-        storage::persist(&db, key, &legacy).unwrap();
         let report = fake_report();
         persist(&db, key, &report, Some((5000, 12345))).unwrap();
         let conn = Connection::open(&db).unwrap();
-        let (legacy_count, feature_count, catalog_count, state_count): (i64, i64, i64, i64) =
+        let (feature_count, catalog_count, state_count): (i64, i64, i64) =
             (
-                conn.query_row("SELECT count(*) FROM mood_tracks", [], |r| r.get(0)).unwrap(),
                 conn.query_row("SELECT count(*) FROM feature_tracks", [], |r| r.get(0)).unwrap(),
                 conn.query_row("SELECT count(*) FROM feature_models", [], |r| r.get(0)).unwrap(),
                 conn.query_row("SELECT count(*) FROM feature_track_state", [], |r| r.get(0)).unwrap(),
             );
-        assert_eq!((legacy_count, feature_count, catalog_count, state_count), (1, 2, 2, 2));
+        assert_eq!((feature_count, catalog_count, state_count), (2, 2, 2));
         let lengths = conn.prepare(
             "SELECT model_id, length(scores_f32_le) FROM feature_tracks ORDER BY model_id",
         ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
