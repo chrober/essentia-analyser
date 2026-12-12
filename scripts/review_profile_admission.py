@@ -233,7 +233,7 @@ def verify(review, expected_sha256, baseline, candidate, manifest, source_root):
                      'authorized review digest. Generalization remains a review judgment.')
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     for command in ('prepare', 'verify'):
@@ -247,7 +247,7 @@ def main():
             p.add_argument('--review', type=Path, required=True)
             p.add_argument('--expected-review-sha256', required=True,
                            help='Independently authorized exact review file SHA-256')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     inputs = (args.baseline, args.candidate, args.manifest, args.source_root)
     try:
         if args.command == 'prepare':
