@@ -14,6 +14,9 @@ from compare_profile_parity_evidence import compare, extract, file_hash, require
 
 
 def sources(root, manifest):
+    # Windows temporary paths may use short-name aliases; resolve the root
+    # as well as each file before performing the containment check.
+    root=root.resolve(strict=True)
     keys = manifest.read_text(encoding='utf-8-sig').splitlines()
     require(2 <= len(keys) <= 32 and len(keys)==len(set(keys)), 'Use 2–32 distinct exact relative keys')
     result = {}
@@ -138,6 +141,10 @@ def main():
             for name,digest in inputs.items():
                 require(file_hash(getattr(args,name))==digest,'Input binary/registry changed')
             side=extract(db)
+            require(side['identity']['executable_sha256']==inputs['analyser'],
+                    'Producing scanner hash differs from selected executable')
+            require(all(p['hashes'].get('essentia_cpp_worker_binary_sha256')==inputs['worker']
+                        for p in side['profiles'].values()),'Producing native worker hash differs from selected executable')
             improvement='native-'+mode+'-streaming-v1'
             require(side['identity']['improvements']==[improvement],'Unexpected producing improvement recipe')
             require(side['tracks'][args.long_key]['patches']==args.expected_long_patches,'Wrong full long count')
