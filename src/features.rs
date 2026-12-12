@@ -1466,6 +1466,7 @@ fn save_completion(
     progress: &mut ScanProgress,
     started: Instant,
 ) -> Result<()> {
+    if progress.poll_cancel(){summary.cancelled=true;}
     let (job, result) = if progress.status_mode() || progress.has_events() || progress.has_cancel() {
         loop {
             match rx.recv_timeout(std::time::Duration::from_secs(1)) {
@@ -1529,6 +1530,7 @@ fn save_completion(
     if let Some(load) = monitor.sample() {
         diagnostics.sample(load);
     }
+    if progress.poll_cancel(){summary.cancelled=true;}
     scan_status(progress, summary, started, false, false);
     Ok(())
 }
@@ -1918,6 +1920,60 @@ mod tests {
             [serde_json::to_string(&keys).unwrap()],
         ).unwrap();
         conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn cancellation_drains_already_admitted_results_through_sqlite_writer() {
+        let db=history_fixture_db();
+        let marker=db.with_extension("stop");
+        let source=db.with_extension("flac");
+        std::fs::write(&source,b"synthetic immutable audio").unwrap();
+        let state=crate::batch::file_stat(&source).unwrap();
+        let mut report=fake_report();
+        report.audio_sha256=sha256_file(&source).unwrap();
+        let profiles=test_profiles(&report);
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let run_id=fixture_run(&conn,&profiles);
+        let mut progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        progress.set_cancel(crate::scan_cancel::Control::new(&marker).unwrap());
+        let mut summary=ScanSummary{
+            model_ids:vec!["genre".into(),"moodtheme".into()],
+            workers:2,bliss_tracks:3,checked:2,up_to_date:0,retained_failed:0,
+            retained_unverified:0,selection_skipped:0,pending:2,analyzed:0,
+            missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
+            limit_reached:false,cancelled:false,elapsed_seconds:0.0,
+            model_sessions_initialized:true,experimental_results:true,
+            priority:None,diagnostics:None,
+        };
+        let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
+        for track in ["one.flac","two.flac"]{
+            let mut r=fake_report();
+            r.audio_sha256=report.audio_sha256.clone();
+            let proof=crate::source_guard::SourceEvidence::begin(&source,Some(state)).unwrap();
+            proof.finish(&r.audio_sha256).unwrap();
+            tx.send((FeatureJob{track:track.into(),path:source.clone(),state},Ok((r,None,proof)))).unwrap();
+        }
+        drop(tx);
+        std::fs::write(&marker,b"").unwrap();
+        let mut diagnostics=ScanDiagnostics::default();
+        let mut monitor=crate::resources::ResourceMonitor::new();
+        let started=Instant::now();
+        for _ in 0..2 {
+            save_completion(&rx,&mut conn,&mut summary,&mut diagnostics,&mut monitor,
+                CompletionPolicy{expected:None,embedding_dir:None,profiles:&profiles,run_id},
+                &mut progress,started).unwrap();
+        }
+        assert!(summary.cancelled);
+        assert!(progress.poll_cancel());
+        assert_eq!(summary.analyzed,2);
+        assert_eq!(summary.pending,2);
+        assert_eq!(summary.failures,0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE outcome='success'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+        assert!(marker.exists());
+        drop(conn);
+        for path in [db,marker,source]{std::fs::remove_file(path).unwrap();}
     }
 
     #[test]

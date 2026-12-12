@@ -33,5 +33,7 @@ and clean up only after reaping the intended child. Browser callers must
 not supply arbitrary paths or process IDs. Do not use a shared world-writable
 directory. Remote management and actual Lyrion dispatch remain separate.
 
-Tests cover marker admission and latching. Full native/ONNX cancellation
-and actual process-tree lifecycle need Windows/Linux integration testing.
+Tests cover marker admission/latching and draining two already-admitted
+synthetic completions through the actual SQLite writer with intact attempt
+links. This does not execute ONNX. Full native/ONNX cancellation and actual
+process-tree lifecycle need Windows/Linux integration testing.
