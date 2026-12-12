@@ -371,7 +371,9 @@ impl FeatureEngine {
                 let decode_seconds=at.elapsed().as_secs_f64();
                 let at=Instant::now();
                 let mel=preprocess::mel_spectrogram(&audio)?;
+                drop(audio);
                 let patches=preprocess::patches(&mel,max_patches)?;
+                drop(mel);
                 let features_seconds=at.elapsed().as_secs_f64();
                 for patch in patches { infer(patch)?; }
                 (decode_seconds,features_seconds,None)
