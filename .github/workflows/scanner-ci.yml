@@ -61,6 +61,13 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_audit_windows_native_release.py'
           python3 -m unittest discover -s tests -p 'test_triage_windows_native_license_gaps.py'
           python3 -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
+      - name: Test optional process-tree benchmark tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "${{ runner.temp }}/measurement-venv"
+          "${{ runner.temp }}/measurement-venv/bin/python" -m pip install --disable-pip-version-check psutil==7.2.2
+          "${{ runner.temp }}/measurement-venv/bin/python" -m unittest discover -s tests -p 'test_scan_process_tree_measurement.py'
 
   scanner-windows:
     name: Rust and C++ protocol fixture / Windows
@@ -98,3 +105,13 @@ jobs:
         run: |
           python -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
           if ($LASTEXITCODE -ne 0) { throw 'Profile evidence tests failed' }
+      - name: Test optional process-tree benchmark tooling
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP/measurement-venv"
+          if ($LASTEXITCODE -ne 0) { throw 'Measurement test environment failed' }
+          $python = Join-Path $env:RUNNER_TEMP 'measurement-venv/Scripts/python.exe'
+          & $python -m pip install --disable-pip-version-check psutil==7.2.2
+          if ($LASTEXITCODE -ne 0) { throw 'Optional measurement test dependency failed' }
+          & $python -m unittest discover -s tests -p 'test_scan_process_tree_measurement.py'
+          if ($LASTEXITCODE -ne 0) { throw 'Process-tree measurement tests failed' }
