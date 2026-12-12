@@ -60,6 +60,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_executable_names.py'
           python3 -m unittest discover -s tests -p 'test_audit_windows_native_release.py'
           python3 -m unittest discover -s tests -p 'test_triage_windows_native_license_gaps.py'
+          python3 -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
 
   scanner-windows:
     name: Rust and C++ protocol fixture / Windows
@@ -92,3 +93,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p 'test_executable_names.py'
           if ($LASTEXITCODE -ne 0) { throw 'Executable naming contract failed' }
+      - name: Verify read-only profile compatibility evidence
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
+          if ($LASTEXITCODE -ne 0) { throw 'Profile evidence tests failed' }
