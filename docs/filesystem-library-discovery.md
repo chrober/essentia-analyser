@@ -76,12 +76,9 @@ Existing -Run/-Resume and output-directory checks remain.
 
 ## Remaining work
 
-Read-only comparison of old and new catalogue keys, exact-byte move/rename
-reconciliation with original producing-attempt provenance, and explicit
-retirement policy are separate work. Semantic profile admission and
-improvement-specific reanalysis remain separate from catalogue discovery.
-No native DSP or ONNX model changes are required for filesystem discovery.
-
+Semantic profile admission and improvement-specific reanalysis remain
+separate from catalogue maintenance. No native DSP or ONNX model changes
+are required for filesystem discovery or exact-byte moves.
 
 ## Explicit removal of missing files
 
@@ -116,3 +113,48 @@ A dry-run uses the same checks, does not create or migrate a sidecar.
 Summary `missing_cleanup` reports candidate/removed tracks and feature
 rows separately, plus retained unverified paths. The PowerShell launcher
 supports explicit `-RemoveMissing` with its existing -Run/-Resume contract.
+
+
+## Exact-byte moves and renames
+
+Use `--reconcile-moved --dry-run` for a read-only preview; omit dry-run to
+apply. `--reconcile-moved --remove-missing` first reconciles verified
+moves, then removes only remaining confirmed missing paths. Normal
+incremental analysis follows both stages. The PowerShell launcher accepts
+`-ReconcileMoved`. Both catalogue maintenance operations apply to the
+entire unrestricted filesystem catalogue, even with a bounded --max-new.
+Reconciliation is incompatible with explicit --reanalyse.
+
+The scanner matches missing active identities against newly discovered
+unoccupied paths using stored file size as a prefilter and an independently
+computed SHA-256 of original bytes as proof. It requires a one-to-one
+match among missing hash owners and candidate new paths, complete requested
+heads with exact model keys, valid current state/diagnostic rows and linked
+successful producing attempts under the same recorded root. No metadata
+heuristics or audio decoding is used. Ambiguous or unverified matching
+sources are protected from combined cleanup; ambiguous destinations are
+ordinary incremental analysis candidates. Sources without usable size/hash
+are also protected in the combined operation. Unlinked legacy features
+are not asserted to have known producing provenance. Case-only Windows
+renames are conservatively retained, not reconciled, when the old path
+still resolves.
+
+For each matched head, a lazy additive schema-v3
+`feature_identity_reconciliations` row records the original producing
+attempt, model key, exact hash, previous/current path and stat, and previous
+relocation ID. The original attempt, run, vectors, model keys and analysis
+timestamps are unchanged. Current feature/state/diagnostic/link rows move
+transactionally. Repeated moves extend the chain; the updated audit verifies
+it from original producing path/stat to current identity. No analysis
+attempt is fabricated. A fresh actual analysis uses its own attempt.
+The schema addition is created only on the first successful move; older
+scanner writers deliberately reject unknown tables. Existing external
+consumers which assume identical active/producing paths must be updated
+before publishing such a sidecar. The fresh-cohort parity and cancellation
+test tools intentionally still require directly produced rows.
+Each proposed relocation is checked again for source absence and destination
+stability before commit. This is not an atomic filesystem snapshot.
+Reconciliation and cleanup are separate transactions; a later failure
+does not undo a completed reconciliation. Back up the DB and use a stable
+mounted root with one writer. No source audio is modified. No semantic
+profile migration is authorized.

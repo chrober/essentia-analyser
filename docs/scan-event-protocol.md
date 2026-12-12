@@ -34,7 +34,8 @@ feature coverage. The plugin should query its own cached counts of
 published generations separately. No guessed ETA.
 
 Phases: initializing, verifying_backend, verifying_profiles,
-selecting_sources, validating_manifest, previewing, analysing, cancelling, finished.
+selecting_sources, validating_manifest, discovering_files, reconciling_tracks,
+checking_missing_files, previewing, analysing, cancelling, finished.
 Running snapshots are throttled to two seconds (phase transitions and
 final snapshots can bypass throttling). No fake heartbeat during a
 blocking synchronous source operation. Parallel completion waits can

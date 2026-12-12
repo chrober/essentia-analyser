@@ -10,6 +10,19 @@ LIMIT = 2 * 1024**3
 def read_only(path):
     return sqlite3.connect(path.resolve(strict=True).as_uri() + '?mode=ro', uri=True)
 
+def valid_relocation_chain(rows, key, fingerprint, digest, size, origin, origin_ns, current_ns):
+    previous = None
+    path, ns = origin, origin_ns
+    if not isinstance(path, str) or not isinstance(ns, int):
+        return False
+    for rid, prior, old, new, model_key, audio, nbytes, before, after in rows:
+        if (prior != previous or old != path or old == new or model_key != fingerprint
+                or audio != digest or nbytes != size or before != ns or not isinstance(after, int)):
+            return False
+        previous, path, ns = rid, new, after
+    return path == key and ns == current_ns
+
+
 def audit(sidecar, bliss):
     sidecar = sidecar.resolve(strict=True)
     bliss = bliss.resolve(strict=True)
@@ -30,8 +43,15 @@ def audit(sidecar, bliss):
         if len(eligible) != len(keys) or any(not isinstance(k, str) or not k for k in keys):
             raise ValueError('ambiguous or invalid Bliss eligible keys')
         history_tables = {'analysis_runs', 'analysis_attempts', 'feature_attempt_links'}
-        present = {row[0] for row in s.execute("SELECT name FROM sqlite_master WHERE type='table'")} & history_tables
+        tables = {row[0] for row in s.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        present = tables & history_tables
         history_available = present == history_tables
+        relocations = {}
+        if 'feature_identity_reconciliations' in tables:
+            for attempt, head, *event in s.execute('''SELECT producing_attempt_id,model_id,reconciliation_id,previous_id,
+                from_track,to_track,model_key,audio_sha256,file_size,from_modified_ns,to_modified_ns
+                FROM feature_identity_reconciliations ORDER BY reconciliation_id'''):
+                relocations.setdefault((attempt,head), []).append(event)
         coverage = {}
         matched = {}
         linked = {}
@@ -39,11 +59,11 @@ def audit(sidecar, bliss):
             valid_keys = set()
             fingerprints = {}
             linked_keys = set()
-            columns = ',r.model_keys_json' if history_available else ',NULL'
+            columns = ',r.model_keys_json,a.attempt_id,a.track_file,a.modified_ns,st.modified_ns,t.audio_sha256,st.file_size' if history_available else ',NULL,NULL,NULL,NULL,NULL,NULL,NULL'
             joins = '''LEFT JOIN feature_attempt_links l ON l.track_file=t.track_file AND l.model_id=t.model_id
-                LEFT JOIN analysis_attempts a ON a.attempt_id=l.attempt_id AND a.track_file=t.track_file
+                LEFT JOIN analysis_attempts a ON a.attempt_id=l.attempt_id
                     AND a.outcome='success' AND a.audio_sha256=t.audio_sha256
-                    AND a.file_size=st.file_size AND a.modified_ns=st.modified_ns
+                    AND a.file_size=st.file_size
                 LEFT JOIN analysis_runs r ON r.run_id=a.run_id''' if history_available else ''
             rows = s.execute('''SELECT t.track_file,t.model_key,m.validated_against_essentia''' + columns + '''
                 FROM feature_tracks t JOIN feature_models m ON m.model_key=t.model_key
@@ -53,7 +73,8 @@ def audit(sidecar, bliss):
                 AND typeof(t.scores_f32_le)='blob' AND length(t.scores_f32_le)=?
                 AND st.file_size>0 AND length(t.audio_sha256)=64
                 AND m.validated_against_essentia IN (0,1)''', (model,capability,dims*4))
-            for key, fingerprint, validated, model_keys_json in rows:
+            reconciled_keys = set()
+            for key, fingerprint, validated, model_keys_json, attempt, origin, origin_ns, current_ns, digest, size in rows:
                 if key not in eligible:
                     continue
                 valid_keys.add(key)
@@ -62,8 +83,12 @@ def audit(sidecar, bliss):
                         model_keys = json.loads(model_keys_json)
                     except (TypeError, ValueError):
                         model_keys = None
-                    if isinstance(model_keys, dict) and model_keys.get(model) == fingerprint:
+                    chain = relocations.get((attempt,model), [])
+                    if (isinstance(model_keys, dict) and model_keys.get(model) == fingerprint
+                            and valid_relocation_chain(chain,key,fingerprint,digest,size,origin,origin_ns,current_ns)):
                         linked_keys.add(key)
+                        if chain:
+                            reconciled_keys.add(key)
                 counter = fingerprints.setdefault(fingerprint, {'tracks':0,'validated_against_essentia':bool(validated)})
                 counter['tracks'] += 1
             matched[model] = valid_keys
@@ -72,6 +97,7 @@ def audit(sidecar, bliss):
                                'missing_or_unmatched':len(eligible-valid_keys),
                                'fingerprints':fingerprints,
                                'matching_producing_attempt_tracks':len(linked_keys),
+                               'reconciled_producing_attempt_tracks':len(reconciled_keys),
                                'unknown_or_unmatched_provenance_tracks':len(valid_keys-linked_keys)}
     size = sidecar.stat().st_size
     return {'schema':'essentia-guidance-sidecar-audit-v2',

@@ -64,6 +64,29 @@ class GuidanceAudit(unittest.TestCase):
                 s.execute("UPDATE analysis_attempts SET modified_ns=43 WHERE attempt_id=1")
             s.close()
             self.assertEqual(module.audit(side, bliss)['both_heads_matching_producing_attempt'], 0)
+            with sqlite3.connect(side) as s:
+                s.executescript("""CREATE TABLE feature_identity_reconciliations(
+                    reconciliation_id INTEGER,producing_attempt_id INTEGER,model_id TEXT,model_key TEXT,
+                    audio_sha256 TEXT,from_track TEXT,to_track TEXT,file_size INTEGER,
+                    from_modified_ns INTEGER,to_modified_ns INTEGER,previous_id INTEGER);
+                    INSERT INTO feature_identity_reconciliations VALUES
+                    (1,1,'genre','g',printf('%064d',0),'a','renamed',1,43,50,NULL),
+                    (2,1,'moodtheme','m',printf('%064d',0),'a','renamed',1,43,50,NULL),
+                    (3,1,'genre','g',printf('%064d',0),'renamed','b',1,50,51,1),
+                    (4,1,'moodtheme','m',printf('%064d',0),'renamed','b',1,50,51,2);
+                    DELETE FROM feature_tracks WHERE track_file='b';
+                    DELETE FROM feature_track_state WHERE track_file='b';
+                    UPDATE feature_tracks SET track_file='b' WHERE track_file='a';
+                    UPDATE feature_track_state SET track_file='b',modified_ns=51 WHERE track_file='a';
+                    UPDATE feature_attempt_links SET track_file='b' WHERE track_file='a';""")
+            s.close()
+            r=module.audit(side,bliss)
+            self.assertEqual(r['both_heads_matching_producing_attempt'],1)
+            self.assertEqual(r['heads']['genre']['reconciled_producing_attempt_tracks'],1)
+            with sqlite3.connect(side) as s:
+                s.execute("UPDATE feature_identity_reconciliations SET previous_id=NULL WHERE reconciliation_id=3")
+            s.close()
+            self.assertEqual(module.audit(side,bliss)['both_heads_matching_producing_attempt'],0)
             Path(str(side)+'-wal').touch()
             with self.assertRaises(ValueError):
                 module.audit(side, bliss)

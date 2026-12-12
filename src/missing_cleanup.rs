@@ -15,6 +15,7 @@ pub struct CleanupReport {
     pub removed_tracks: usize,
     pub removed_feature_rows: usize,
     pub retained_unverified_tracks: usize,
+    pub retained_reconciliation_tracks: usize,
 }
 
 fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -25,7 +26,7 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// Check all components without following links. Only NotFound is evidence
 /// of absence; verify that the containing directory can still be enumerated.
 /// A skipped junction, nonregular entry or existing file is retained.
-fn confirmed_missing(root: &Path, key: &str) -> Result<bool> {
+pub(crate) fn confirmed_missing(root: &Path, key: &str) -> Result<bool> {
     if !library_discovery::portable_key(key) { return Ok(false); }
     let mut path=root.to_path_buf();
     let mut parts=key.split('/').peekable();
@@ -68,7 +69,7 @@ fn confirmed_missing(root: &Path, key: &str) -> Result<bool> {
 /// Require recorded source-root provenance from currently linked features.
 /// Older unlinked rows may be considered only when the sidecar has a known
 /// matching root and at least one still-present exact active track.
-fn verify_root(conn: &Connection, root: &Path) -> Result<()> {
+pub(crate) fn verify_root(conn: &Connection, root: &Path) -> Result<()> {
     if !table_exists(conn,"analysis_runs")? || !table_exists(conn,"analysis_attempts")?
         || !table_exists(conn,"feature_attempt_links")? {
         bail!("Missing cleanup requires recorded source-root provenance");
@@ -97,7 +98,7 @@ fn verify_root(conn: &Connection, root: &Path) -> Result<()> {
 }
 
 fn cleanup_inner(conn: &Connection, root: &Path, discovered: &[String], dry_run: bool,
-    progress: &mut ScanProgress) -> Result<CleanupReport> {
+    protected:&BTreeSet<String>, preview_anchor:Option<&str>, progress: &mut ScanProgress) -> Result<CleanupReport> {
     let root_real=fs::canonicalize(root).context("Cannot resolve cleanup music root")?;
     if !root_real.is_dir() || discovered.is_empty() {
         bail!("Missing cleanup requires a nonempty complete filesystem discovery");
@@ -119,6 +120,7 @@ fn cleanup_inner(conn: &Connection, root: &Path, discovered: &[String], dry_run:
         progress.check_cancel()?;
         progress.update(format_args!("CLEANUP: {index}/{} stored identities checked",keys.len()),false,true);
         if catalogue.contains(key.as_str()) { continue; }
+        if protected.contains(key) { report.retained_reconciliation_tracks+=1; continue; }
         if confirmed_missing(&root_real,key)? {
             missing.push(key);
         } else {
@@ -137,6 +139,12 @@ fn cleanup_inner(conn: &Connection, root: &Path, discovered: &[String], dry_run:
                 anchor=Some(key);
                 break;
             }
+        }
+    }
+    if anchor.is_none() && dry_run {
+        if let Some(key)=preview_anchor.filter(|k|catalogue.contains(*k)) {
+            library_discovery::checked_path(&root_real,key)?;
+            anchor=Some(key.to_owned());
         }
     }
     let anchor=anchor.context("Missing cleanup refused: no existing active track overlaps the discovered catalogue")?;
@@ -172,20 +180,25 @@ fn cleanup_inner(conn: &Connection, root: &Path, discovered: &[String], dry_run:
 /// back all deletions; a read-only preview uses the same candidate checks.
 pub fn reconcile(conn: &mut Connection, root: &Path, discovered: &[String], dry_run: bool,
     progress: &mut ScanProgress) -> Result<CleanupReport> {
+    reconcile_protected(conn,root,discovered,dry_run,&BTreeSet::new(),None,progress)
+}
+
+pub(crate) fn reconcile_protected(conn:&mut Connection,root:&Path,discovered:&[String],dry_run:bool,
+    protected:&BTreeSet<String>,preview_anchor:Option<&str>,progress:&mut ScanProgress)->Result<CleanupReport> {
     let report=if dry_run {
         let tx=conn.transaction()?;
-        let report=cleanup_inner(&tx,root,discovered,true,progress)?;
+        let report=cleanup_inner(&tx,root,discovered,true,protected,preview_anchor,progress)?;
         tx.rollback()?;
         report
     } else {
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let report=cleanup_inner(&tx,root,discovered,false,progress)?;
+        let report=cleanup_inner(&tx,root,discovered,false,protected,None,progress)?;
         progress.check_cancel()?;
         tx.commit()?;
         report
     };
-    progress.message(format_args!("CLEANUP: {} missing identities ({} active feature rows); {} removed; {} unverified retained",
-        report.missing_tracks,report.missing_feature_rows,report.removed_tracks,report.retained_unverified_tracks));
+    progress.message(format_args!("CLEANUP: {} missing identities ({} active feature rows); {} removed; {} unverified retained; {} protected by reconciliation",
+        report.missing_tracks,report.missing_feature_rows,report.removed_tracks,report.retained_unverified_tracks,report.retained_reconciliation_tracks));
     Ok(report)
 }
 

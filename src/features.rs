@@ -700,6 +700,8 @@ pub struct ScanSummary {
     diagnostics: Option<ScanDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_cleanup: Option<crate::missing_cleanup::CleanupReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_reconciliation: Option<crate::track_reconciliation::MoveReport>,
 }
 
 
@@ -828,6 +830,7 @@ pub struct ScanOptions<'a> {
     pub tracks_file: Option<&'a Path>,
     pub excludes: &'a [String],
     pub remove_missing: bool,
+    pub reconcile_moved: bool,
     pub embedding_dir: Option<&'a Path>,
     pub db: &'a Path,
     pub models_dir: &'a Path,
@@ -888,6 +891,10 @@ fn read_track_manifest(path: &Path) -> Result<Vec<String>> {
 fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Vec<String>> {
     if !options.excludes.is_empty() && (options.bliss_db.is_some() || options.tracks_file.is_some()) {
         bail!("--exclude requires filesystem discovery");
+    }
+    if options.reconcile_moved && (options.bliss_db.is_some() || options.tracks_file.is_some()
+        || !options.excludes.is_empty() || options.only_track.is_some() || options.library_root.is_some() || options.reanalyse.is_some()) {
+        bail!("--reconcile-moved requires unrestricted incremental filesystem discovery");
     }
     if options.remove_missing && (options.bliss_db.is_some() || options.tracks_file.is_some()
         || !options.excludes.is_empty() || options.only_track.is_some() || options.library_root.is_some()) {
@@ -1119,6 +1126,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "catalogue_source": if options.bliss_db.is_some() {"bliss"} else if options.tracks_file.is_some() {"manifest"} else {"filesystem"},
         "discovery_exclusions": options.excludes,
         "remove_missing": options.remove_missing,
+        "reconcile_moved": options.reconcile_moved,
         "source_root": options.source_root,
         "library_root": options.library_root,
         "only_track": options.only_track,
@@ -1303,6 +1311,32 @@ fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Inst
     ), force, false);
 }
 
+fn reconcile_catalogue(
+    conn:Option<&mut Connection>, options:&ScanOptions<'_>, profiles:&[Profile], tracks:&[String],
+    run_id:Option<i64>, progress:&mut ScanProgress,
+) -> Result<(Option<crate::track_reconciliation::MoveReport>,Option<crate::missing_cleanup::CleanupReport>)> {
+    let Some(db)=conn else {
+        return Ok((options.reconcile_moved.then(crate::track_reconciliation::MoveReport::default),
+            options.remove_missing.then(crate::missing_cleanup::CleanupReport::default)));
+    };
+    let moved=if options.reconcile_moved {
+        let root=options.source_root.context("Reconciliation requires --source-root")?;
+        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+        Some(crate::track_reconciliation::reconcile(db,root,tracks,&requested,run_id,progress,
+            |conn,track,state|is_scan_complete(conn,track,profiles,state,None,options.backend.preprocessing()))?)
+    } else {None};
+    let cleanup=if options.remove_missing {
+        let root=options.source_root.context("Missing cleanup requires --source-root")?;
+        Some(if let Some(report)=&moved {
+            crate::missing_cleanup::reconcile_protected(db,root,tracks,options.dry_run,
+                &report.protected,report.planned.keys().next().map(String::as_str),progress)?
+        } else {
+            crate::missing_cleanup::reconcile(db,root,tracks,options.dry_run,progress)?
+        })
+    } else {None};
+    Ok((moved,cleanup))
+}
+
 pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
     let started = Instant::now();
     progress.check_cancel()?;
@@ -1358,13 +1392,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         check_profile_gate(db,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
         Some(start_history(db, &options, &profiles, progress)?)
     };
-    let missing_cleanup = if options.remove_missing {
-        let root=options.source_root.context("Missing cleanup requires --source-root")?;
-        Some(match conn.as_mut() {
-            Some(db)=>crate::missing_cleanup::reconcile(db,root,&tracks,options.dry_run,progress)?,
-            None=>crate::missing_cleanup::CleanupReport::default(),
-        })
-    } else { None };
+    let (track_reconciliation,missing_cleanup)=reconcile_catalogue(conn.as_mut(),&options,&profiles,&tracks,run_id,progress)?;
     let mut engine = None;
     let mut summary = ScanSummary {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
@@ -1374,7 +1402,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
-        priority: None, diagnostics: None, missing_cleanup,
+        priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
     };
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
@@ -1420,6 +1448,13 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                 continue;
             }
         };
+        if options.dry_run {
+            if let Some(expected)=summary.track_reconciliation.as_ref().and_then(|r|r.planned.get(&track)) {
+                if *expected!=state {bail!("Source changed after reconciliation preview")}
+                summary.up_to_date+=1;
+                continue;
+            }
+        }
         if options.reanalyse.is_none() {
             let decision = conn.as_ref().map(|db| incremental_decision(
                 db,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
@@ -1617,10 +1652,7 @@ fn scan_parallel(
     let mut conn = storage::open_scan_db(options.db)?;
     check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
     let run_id = start_history(&conn,&options,&profiles,progress)?;
-    let missing_cleanup=if options.remove_missing {
-        Some(crate::missing_cleanup::reconcile(&mut conn,
-            options.source_root.context("Missing cleanup requires --source-root")?,&tracks,false,progress)?)
-    } else { None };
+    let (track_reconciliation,missing_cleanup)=reconcile_catalogue(Some(&mut conn),&options,&profiles,&tracks,Some(run_id),progress)?;
     // Scan capacity is fixed at startup, independent of the number of
     // remaining songs or temporarily idle workers.
     let pool_size = options.workers.min(tracks.len()).max(1);
@@ -1642,7 +1674,7 @@ fn scan_parallel(
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
-        priority: None, diagnostics: None, missing_cleanup,
+        priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
     };
 
     progress.event_phase("analysing");
@@ -1834,7 +1866,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "Artist/one.flac\nArtist/missing.flac\n").unwrap();
         let mut options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,reconcile_moved:false,
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre",
@@ -1877,7 +1909,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "linked.wav\n").unwrap();
         let options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,reconcile_moved:false,
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre", source_root: Some(music.as_path()),
@@ -1996,6 +2028,111 @@ mod tests {
     }
 
     #[test]
+    fn exact_move_preview_and_repeat_preserve_vectors_and_original_attempt() {
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        std::fs::create_dir(&music).unwrap();
+        let old=music.join("old.flac");
+        std::fs::write(&old,b"original bytes").unwrap();
+        let state=crate::batch::file_stat(&old).unwrap();
+        let mut report=fake_report();
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy};
+        let backend=BackendChoice::Essentia {
+            executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
+            deployment_sha256: None, timeout_seconds:900, decoder_policy:Some(DecoderPolicy::Accept),
+            container_recovery:false,patch_streaming:false,pcm_streaming:false,
+        };
+        report.preprocessing_version=backend.preprocessing();
+        for c in report.classifications.values_mut() {
+            let labels:Vec<_>=c.scores.keys().cloned().collect();
+            c.model_key=storage::model_key_for(&c.embedding_model,&c.classification_model,
+                &c.models_sha256,report.preprocessing_version,c.aggregation,&labels,false).unwrap();
+        }
+        report.decoder_diagnostics=Some(DecoderDiagnostics{
+            warning_count:1,stderr_lines:1,warning_messages:vec!["original warning".into()],
+            ..DecoderDiagnostics::new(DecoderPolicy::Accept)
+        });
+        report.audio_sha256=sha256_file(&old).unwrap();
+        let profiles=test_profiles(&report);
+        let db=temp.path().join("features.db");
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let run=fixture_run(&conn,&profiles);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",
+            params![serde_json::json!({"source_root":music}).to_string(),run]).unwrap();
+        persist_with_history(&mut conn,"old.flac",&report,Some(state),Some(run)).unwrap();
+        let original:(i64,String,Vec<u8>)=conn.query_row("SELECT l.attempt_id,t.analyzed_at,t.scores_f32_le
+            FROM feature_tracks t JOIN feature_attempt_links l USING(track_file,model_id)
+            WHERE t.model_id='genre'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        std::fs::rename(&old,music.join("new.flac")).unwrap();
+        std::fs::write(music.join("different.flac"),b"changed! bytes").unwrap();
+        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+        let mut progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        let keys=vec!["new.flac".to_owned(),"different.flac".to_owned()];
+        drop(conn);
+        let before=std::fs::read(&db).unwrap();
+        let mut ro=storage::open_readonly_scan_db(&db).unwrap().unwrap();
+        let current=|c:&Connection,k:&str,st|is_scan_complete(c,k,&profiles,st,None,report.preprocessing_version);
+        let preview=crate::track_reconciliation::reconcile(&mut ro,&music,&keys,&requested,None,&mut progress,current).unwrap();
+        assert_eq!((preview.matched_tracks,preview.matched_feature_rows,preview.moved_tracks),(1,2,0));
+        assert!(preview.protected.contains("old.flac"));
+        assert_eq!(preview.hashed_candidates,2);
+        let cleanup=crate::missing_cleanup::reconcile_protected(&mut ro,&music,&keys,true,
+            &preview.protected,Some("new.flac"),&mut progress).unwrap();
+        assert_eq!(cleanup.missing_tracks,0);
+        drop(ro);
+        assert_eq!(before,std::fs::read(&db).unwrap());
+        conn=storage::open_scan_db(&db).unwrap();
+        let applied=crate::track_reconciliation::reconcile(&mut conn,&music,&keys,&requested,Some(run),&mut progress,current).unwrap();
+        assert_eq!(applied.moved_tracks,1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let new:(i64,String,Vec<u8>)=conn.query_row("SELECT l.attempt_id,t.analyzed_at,t.scores_f32_le
+            FROM feature_tracks t JOIN feature_attempt_links l USING(track_file,model_id)
+            WHERE t.model_id='genre'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(original,new);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_diagnostics WHERE track_file='new.flac' AND status='accepted' AND warning_count=1",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_decode_messages WHERE track_file='new.flac' AND warning_messages_json='[\"original warning\"]'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(incremental_decision(&conn,"new.flac",&profiles,
+            crate::batch::file_stat(&music.join("new.flac")).unwrap(),None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
+        std::fs::rename(music.join("new.flac"),music.join("again.flac")).unwrap();
+        let keys=vec!["again.flac".to_owned(),"different.flac".to_owned()];
+        assert_eq!(crate::track_reconciliation::reconcile(&mut conn,&music,&keys,&requested,Some(run),&mut progress,current).unwrap().moved_tracks,1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_identity_reconciliations WHERE previous_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        // Reopening with the new writer accepts the lazy additive table.
+        drop(conn);
+        drop(storage::open_scan_db(&db).unwrap());
+    }
+
+    #[test]
+    fn exact_move_duplicate_destinations_are_protected_from_cleanup() {
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        std::fs::create_dir(&music).unwrap();
+        let old=music.join("old.flac");
+        std::fs::write(&old,b"same bytes").unwrap();
+        let state=crate::batch::file_stat(&old).unwrap();
+        let mut report=fake_report();
+        report.audio_sha256=sha256_file(&old).unwrap();
+        let profiles=test_profiles(&report);
+        let mut conn=storage::open_scan_db(&temp.path().join("features.db")).unwrap();
+        let run=fixture_run(&conn,&profiles);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",
+            params![serde_json::json!({"source_root":music}).to_string(),run]).unwrap();
+        persist_with_history(&mut conn,"old.flac",&report,Some(state),Some(run)).unwrap();
+        std::fs::rename(&old,music.join("one.flac")).unwrap();
+        std::fs::copy(music.join("one.flac"),music.join("two.flac")).unwrap();
+        let keys=vec!["one.flac".to_owned(),"two.flac".to_owned()];
+        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+        let mut p=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        let result=crate::track_reconciliation::reconcile(&mut conn,&music,&keys,&requested,Some(run),&mut p,
+            |c,k,st|is_scan_complete(c,k,&profiles,st,None,report.preprocessing_version)).unwrap();
+        assert_eq!((result.ambiguous_hash_groups,result.moved_tracks),(1,0));
+        assert_eq!(crate::missing_cleanup::reconcile_protected(&mut conn,&music,&keys,false,&result.protected,None,&mut p).unwrap().missing_tracks,0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+
+    #[test]
     fn cancellation_drains_already_admitted_results_through_sqlite_writer() {
         let db=history_fixture_db();
         let marker=db.with_extension("stop");
@@ -2016,7 +2153,7 @@ mod tests {
             missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
             limit_reached:false,cancelled:false,elapsed_seconds:0.0,
             model_sessions_initialized:true,experimental_results:true,
-            priority:None,diagnostics:None,missing_cleanup:None,
+            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,
         };
         let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
         for track in ["one.flac","two.flac"]{
@@ -2175,7 +2312,7 @@ mod tests {
             c.model_key=p.model_key.clone();
         }
         let options=ScanOptions{
-            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,embedding_dir:None,db:&db,
+            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,reconcile_moved:false,embedding_dir:None,db:&db,
             models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
             source_root:None,library_root:None,only_track:None,reanalyse:None,
             allow_profile_migration:false,requested_priority:None,max_new:None,
