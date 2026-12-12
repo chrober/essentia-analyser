@@ -903,6 +903,56 @@ mod tests {
     }
 
     #[test]
+    fn guarded_recovery_is_opt_in_narrow_and_requires_complete_open_failure() {
+        let Some(exe) = std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return; };
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = crate::container_recovery::tests::fixture();
+        let path = dir.path().join("container-open.mp3");
+        std::fs::write(&path,&bytes).unwrap();
+        let worker = || EssentiaWorker::with_timeout(PathBuf::from(&exe), Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Accept));
+        let err = worker().analyze(&path,Some(1)).err().unwrap();
+        assert!(is_decoder_open_failure(&err));
+        let mut enabled = worker().with_container_recovery(true);
+        let recovered = enabled.analyze(&path,Some(1)).unwrap();
+        let evidence = recovered.decoder_diagnostics.unwrap().recovery.unwrap();
+        assert_eq!(evidence.improvement_id,crate::container_recovery::ID);
+        assert_eq!(evidence.source_offset,12);
+        assert_eq!(evidence.extracted_bytes,(bytes.len()-12) as u64);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert_eq!(recovered.patches.len(),1);
+        for name in ["container-open-trailing.mp3","container-open-abnormal.mp3","fail.mp3"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p,&bytes).unwrap();
+            assert!(enabled.analyze(&p,Some(1)).is_err(),"{name}");
+        }
+        let invalid = dir.path().join("container-open-invalid.mp3");
+        std::fs::write(&invalid,b"not a container").unwrap();
+        assert!(enabled.analyze(&invalid,Some(1)).is_err());
+        let ordinary = dir.path().join("ordinary.mp3");
+        std::fs::write(&ordinary,&bytes).unwrap();
+        assert!(enabled.analyze(&ordinary,Some(1)).unwrap().decoder_diagnostics.unwrap().recovery.is_none());
+        let mut reject = EssentiaWorker::with_timeout(PathBuf::from(&exe), Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Reject)).with_container_recovery(true);
+        assert!(reject.analyze(&path,Some(1)).is_err());
+    }
+
+    #[test]
+    fn recovery_profile_remains_distinct_and_never_implicit() {
+        let base = BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"a".repeat(64),
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,container_recovery:false };
+        assert!(base.clone().with_container_recovery(true).is_err());
+        assert!(base.clone().with_decoder_policy(Some("reject")).unwrap().with_container_recovery(true).is_err());
+        assert!(BackendChoice::Rust.with_container_recovery(true).is_err());
+        let accept = base.with_decoder_policy(Some("accept")).unwrap();
+        let enabled = accept.clone().with_container_recovery(true).unwrap();
+        assert!(!accept.recovery_enabled());
+        assert!(enabled.recovery_enabled());
+        assert_ne!(accept.preprocessing(),enabled.preprocessing());
+        assert_eq!(guarded_policy(enabled.preprocessing()),Some(DecoderPolicy::Accept));
+    }
+
+    #[test]
     fn backend_selection_is_explicit() {
         assert!(matches!(BackendChoice::from_cli("rust", None, 900), Ok(BackendChoice::Rust)));
         assert!(BackendChoice::from_cli("unknown", None, 900).is_err());
