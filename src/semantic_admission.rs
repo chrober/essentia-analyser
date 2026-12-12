@@ -308,3 +308,197 @@ impl Row{
             diagnostic_class:if self.stderr==0{"clean"}else if self.warnings>0{"warned"}else{"other-stderr"}.into()}))
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{essentia_worker::{BackendChoice,DecoderPolicy},features::{self,ScanOptions},scan_progress::{ScanProgress,ProgressMode}};
+    use std::{fs,path::PathBuf};
+    fn side(candidate:bool,exe:&str)->Side{
+        let mode=if candidate{"patch-stream-v1-unvalidated"}else{"v1-unvalidated"};
+        let mut profiles=BTreeMap::new();let mut keys=BTreeMap::new();let mut order=BTreeMap::new();
+        for (id,_,dims) in HEADS{
+            let labels=(0..dims).map(|i|format!("label{i:03}")).collect::<Vec<_>>();
+            let m=Model{embedding:"encoder.onnx".into(),classifier:format!("{id}.onnx"),
+                hashes:BTreeMap::from([("encoder.onnx".into(),hash(b"encoder")),
+                    (format!("{id}.onnx"),hash(id.as_bytes())),(WORKER.into(),if candidate{"b"}else{"a"}.repeat(64)),
+                    (DEPLOYMENT.into(),if candidate{"d"}else{"c"}.repeat(64))]),
+                preprocessing:format!("{PREFIX}accept-{mode}"),
+                aggregation:"arithmetic_mean_of_per_patch_sigmoid_scores".into(),labels:labels.clone(),validated:false};
+            keys.insert(id.to_owned(),m.key().unwrap());order.insert(id.to_owned(),labels);profiles.insert(id.to_owned(),m);
+        }
+        let improvements:Vec<String>=if candidate{vec!["native-patch-streaming-v1".into()]}else{vec![]};
+        let recipe_key=digest(&(1,PIPELINE_REVISION,&keys,&order,1usize,&improvements)).unwrap();
+        Side{sha256:if candidate{"e"}else{"f"}.repeat(64),profiles,identity:Identity{
+            executable_sha256:exe.into(),recipe_key,keys,label_order:order,threads:1,improvements,
+            decoder_policy:"accept".into(),os:std::env::consts::OS.into(),arch:std::env::consts::ARCH.into()}}
+    }
+    fn diagnostic(warned:bool)->serde_json::Value{
+        serde_json::json!({"policy":"accept","warning_count":usize::from(warned),"stderr_lines":usize::from(warned),
+            "warning_messages":if warned{vec!["decoder warning"]}else{vec![]},"other_stderr_messages":[]})
+    }
+    fn member(audio:&[u8],warned:bool)->Member{
+        Member{audio_sha256:hash(audio),file_size:audio.len() as i64,patches:5,
+            diagnostic_sha256:digest(&diagnostic(warned)).unwrap(),
+            diagnostic_class:if warned{"warned"}else{"clean"}.into()}
+    }
+    fn fixture_policy(audio:&[u8])->Policy{
+        Policy{schema:"essentia-runtime-admission-policy-v1".into(),direction:"baseline-to-candidate".into(),
+            review_sha256:"1".repeat(64),evidence_sha256:"2".repeat(64),
+            source:side(false,&"3".repeat(64)),
+            target:side(true,&crate::sha256_file(&std::env::current_exe().unwrap()).unwrap()),
+            scopes:BTreeMap::from([("genre".into(),Scope::OrdinaryClean2048),("moodtheme".into(),Scope::ObservedContentOnly)]),
+            observed_content:vec![member(audio,false)]}
+    }
+    fn store_model(conn:&Connection,m:&Model,key:&str){
+        conn.execute("INSERT OR IGNORE INTO feature_models VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![key,m.embedding,m.classifier,serde_json::to_string(&m.hashes).unwrap(),m.preprocessing,
+                m.aggregation,serde_json::to_string(&m.labels).unwrap(),m.validated]).unwrap();
+    }
+    fn populate(conn:&Connection,p:&Policy,track:&str,state:(i64,i64),audio:&[u8],warned:bool){
+        let s=&p.source;let i=&s.identity;let model=&s.profiles["genre"];
+        let settings=serde_json::json!({"analysis_recipe":{
+            "recipe_version":1,"pipeline_revision":PIPELINE_REVISION,"recipe_key":i.recipe_key,
+            "exact_model_keys":i.keys,"inference_label_order":i.label_order,"effective_threads":i.threads,
+            "enabled_improvements":i.improvements},
+            "threads":i.threads,"decoder_warning_policy":i.decoder_policy,"preprocessing_version":model.preprocessing,
+            "native_worker_sha256":model.hashes[WORKER],"native_deployment_sha256":model.hashes[DEPLOYMENT],
+            "os":i.os,"arch":i.arch});
+        conn.execute("INSERT INTO analysis_runs(analyser_version,executable_sha256,settings_json,model_keys_json)
+            VALUES('fixture',?1,?2,?3)",params![i.executable_sha256,settings.to_string(),serde_json::to_string(&i.keys).unwrap()]).unwrap();
+        let run=conn.last_insert_rowid();let d=diagnostic(warned);let h=hash(audio);
+        conn.execute("INSERT INTO analysis_attempts(run_id,track_file,outcome,file_size,modified_ns,audio_sha256,
+            patches_analyzed,sample_rate,diagnostics_json) VALUES(?1,?2,'success',?3,?4,?5,5,16000,?6)",
+            params![run,track,state.0,state.1,h,d.to_string()]).unwrap();
+        let attempt=conn.last_insert_rowid();
+        for (id,cap,dims) in HEADS{
+            let k=&i.keys[id];store_model(conn,&s.profiles[id],k);
+            conn.execute("INSERT INTO feature_tracks(track_file,model_id,capability,audio_sha256,model_key,scores_f32_le,patches_analyzed)
+                VALUES(?1,?2,?3,?4,?5,?6,5)",params![track,id,cap,h,k,vec![0u8;dims*4]]).unwrap();
+            conn.execute("INSERT INTO feature_track_state VALUES(?1,?2,?3,?4,?5)",params![track,id,state.0,state.1,k]).unwrap();
+            conn.execute("INSERT INTO feature_attempt_links VALUES(?1,?2,?3)",params![track,id,attempt]).unwrap();
+            conn.execute("INSERT INTO feature_decode_diagnostics(track_file,model_id,model_key,policy,status,warning_count,
+                stderr_lines,audio_sha256,file_size,modified_ns) VALUES(?1,?2,?3,'accept',?4,?5,?5,?6,?7,?8)",
+                params![track,id,k,if warned{"accepted"}else{"clean"},i64::from(warned),h,state.0,state.1]).unwrap();
+            conn.execute("INSERT INTO feature_decode_messages VALUES(?1,?2,?3,?4,'[]',0,0)",
+                params![track,id,k,d["warning_messages"].to_string()]).unwrap();
+        }
+    }
+
+    fn write_policy(path:&Path,p:&Policy)->String{
+        let bytes=serde_json::to_vec(p).unwrap();fs::write(path,&bytes).unwrap();hash(&bytes)
+    }
+
+    #[test]
+    fn pinned_policy_checks_source_and_target_provenance_and_scope(){
+        let dir=tempfile::tempdir().unwrap();
+        let audio=b"original audio";
+        let path=dir.path().join("song.mp3");fs::write(&path,audio).unwrap();
+        let state=crate::batch::file_stat(&path).unwrap();
+        let p=fixture_policy(audio);
+        let file=dir.path().join("policy.json");let pin=write_policy(&file,&p);
+        assert!(Admission::load(&file,&"0".repeat(64)).is_err());
+        let a=Admission::load(&file,&pin).unwrap();
+        let conn=crate::storage::open_scan_db(Path::new(":memory:")).unwrap();
+        populate(&conn,&p,"song.mp3",state,audio,false);
+        a.check_db(&conn).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
+        assert_eq!(a.evaluate(&conn,"new.mp3",&path,state).unwrap(),Decision::NotApplicable);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,(state.0,state.1+1)).unwrap(),Decision::Withheld);
+        conn.execute("UPDATE analysis_runs SET executable_sha256=?1",[&"8".repeat(64)]).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        conn.execute("UPDATE analysis_runs SET executable_sha256=?1",[&p.source.identity.executable_sha256]).unwrap();
+        conn.execute("DELETE FROM feature_attempt_links WHERE model_id='genre'",[]).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        conn.execute("INSERT INTO feature_attempt_links VALUES('song.mp3','genre',1)",[]).unwrap();
+        let model=&p.target.profiles["genre"];let k=&p.target.identity.keys["genre"];
+        store_model(&conn,model,k);
+        conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE model_id='genre'",[k]).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE model_id='genre'",[&p.source.identity.keys["genre"]]).unwrap();
+        let mut unknown=model.clone();unknown.hashes.insert(WORKER.into(),"9".repeat(64));
+        let unknown_key=unknown.key().unwrap();store_model(&conn,&unknown,&unknown_key);
+        conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE model_id='genre'",[&unknown_key]).unwrap();
+        assert!(a.check_db(&conn).is_err());
+    }
+
+    #[test]
+    fn observed_content_requires_exact_tuple_and_clean_scope_never_admits_warnings(){
+        let dir=tempfile::tempdir().unwrap();let audio=b"warned audio";let path=dir.path().join("song.mp3");
+        fs::write(&path,audio).unwrap();let state=crate::batch::file_stat(&path).unwrap();
+        let mut p=fixture_policy(audio);p.observed_content.push(member(audio,true));
+        let conn=crate::storage::open_scan_db(Path::new(":memory:")).unwrap();
+        populate(&conn,&p,"song.mp3",state,audio,true);
+        let file=dir.path().join("policy.json");let pin=write_policy(&file,&p);
+        let a=Admission::load(&file,&pin).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        p.scopes.insert("genre".into(),Scope::ObservedContentOnly);
+        let pin=write_policy(&file,&p);let a=Admission::load(&file,&pin).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
+        conn.execute("UPDATE feature_decode_messages SET warning_messages_omitted=1 WHERE model_id='genre'",[]).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        conn.execute("UPDATE feature_decode_messages SET warning_messages_omitted=0",[]).unwrap();
+        // Preserve the stored stat but change the actual source bytes.
+        let modified=fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path,vec![b'x';audio.len()]).unwrap();
+        File::options().write(true).open(&path).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+        let now=crate::batch::file_stat(&path).unwrap();
+        if now==state {assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld)}
+        else {assert_eq!(a.evaluate(&conn,"song.mp3",&path,now).unwrap(),Decision::Withheld)}
+    }
+
+    #[test]
+    fn actual_scanner_preview_and_serial_parallel_reuse_never_load_onnx(){
+        let dir=tempfile::tempdir().unwrap();let music=dir.path().join("music");let models=dir.path().join("models");
+        fs::create_dir(&music).unwrap();fs::create_dir(&models).unwrap();
+        let audio=b"fixture audio";
+        let path=music.join("song.mp3");fs::write(&path,audio).unwrap();
+        let state=crate::batch::file_stat(&path).unwrap();let p=fixture_policy(audio);
+        fs::write(models.join("encoder.onnx"),b"encoder").unwrap();
+        let mut descriptors=Vec::new();
+        for (id,cap,dims) in HEADS{
+            fs::write(models.join(format!("{id}.onnx")),id.as_bytes()).unwrap();
+            let meta=format!("{id}.json");
+            fs::write(models.join(&meta),serde_json::json!({"classes":p.target.profiles[id].labels}).to_string()).unwrap();
+            descriptors.push(serde_json::json!({"id":id,"capability":cap,"embedding_model":"encoder.onnx",
+                "classification_model":format!("{id}.onnx"),"metadata":meta,"embedding_dimensions":1280,
+                "expected_classes":dims,"output_type":"sigmoid"}));
+        }
+        let registry=dir.path().join("registry.json");
+        fs::write(&registry,serde_json::json!({"schema_version":2,"models":descriptors}).to_string()).unwrap();
+        let file=dir.path().join("policy.json");let pin=write_policy(&file,&p);
+        let db=dir.path().join("features.db");
+        let conn=crate::storage::open_scan_db(&db).unwrap();populate(&conn,&p,"song.mp3",state,audio,false);drop(conn);
+        let backend=BackendChoice::Essentia{executable:PathBuf::from("nonexistent-worker-fixture"),
+            worker_sha256:"b".repeat(64),deployment_sha256:Some("d".repeat(64)),timeout_seconds:900,
+            decoder_policy:Some(DecoderPolicy::Accept),container_recovery:false,patch_streaming:true,pcm_streaming:false};
+        let make_options=|workers,dry_run,with_policy|ScanOptions{
+            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,reconcile_moved:false,
+            admission_policy:if with_policy{Some(file.as_path())}else{None},
+            admission_policy_sha256:if with_policy{Some(pin.as_str())}else{None},
+            embedding_dir:None,db:&db,models_dir:&models,registry:Some(&registry),models:"genre,moodtheme",
+            source_root:Some(&music),library_root:None,only_track:None,reanalyse:None,allow_profile_migration:false,
+            requested_priority:None,max_new:None,max_errors:1,threads:1,workers,dry_run,backend:backend.clone(),
+        };
+        let mut progress=ScanProgress::new(ProgressMode::Quiet,false);
+        assert!(features::scan(make_options(1,true,false),&mut progress).is_err());
+        let before=fs::read(&db).unwrap();
+        let mut modes=vec![(1,true),(1,false)];
+        if crate::parallel::available_worker_capacity()>=2{modes.push((2,false))}
+        for (workers,dry_run) in modes{
+            let summary=serde_json::to_value(features::scan(make_options(workers,dry_run,true),&mut progress).unwrap()).unwrap();
+            assert_eq!(summary["semantic_admission"]["admitted_tracks"],1);
+            assert_eq!(summary["semantic_admission"]["withheld_tracks"],0);
+            assert_eq!(summary["up_to_date"],1);assert_eq!(summary["pending"],0);
+            assert_eq!(summary["analyzed"],0);assert_eq!(summary["model_sessions_initialized"],false);
+            if dry_run{assert_eq!(before,fs::read(&db).unwrap())}
+            let conn=crate::storage::open_scan_db(&db).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(conn.query_row("SELECT model_key FROM feature_tracks WHERE model_id='genre'",[],|r|r.get::<_,String>(0)).unwrap(),p.source.identity.keys["genre"]);
+        }
+        let mut changed=p.clone();changed.target.identity.executable_sha256="7".repeat(64);
+        let wrong_pin=write_policy(&file,&changed);
+        let mut opts=make_options(1,true,true);opts.admission_policy_sha256=Some(&wrong_pin);
+        assert!(features::scan(opts,&mut progress).is_err());
+    }
+}
