@@ -69,6 +69,36 @@ CREATE TABLE IF NOT EXISTS feature_track_state (
     PRIMARY KEY (track_file, model_id),
     FOREIGN KEY (track_file, model_id) REFERENCES feature_tracks(track_file, model_id) ON DELETE CASCADE
 );
+-- Additive schema-v3 diagnostics; rejected attempts intentionally have no
+-- foreign key to feature_tracks or feature_models, since neither was written.
+CREATE TABLE IF NOT EXISTS feature_decode_diagnostics (
+    track_file TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    policy TEXT NOT NULL CHECK(policy IN ('reject','accept')),
+    status TEXT NOT NULL CHECK(status IN ('clean','accepted','rejected')),
+    warning_count INTEGER NOT NULL CHECK(warning_count >= 0),
+    stderr_lines INTEGER NOT NULL CHECK(stderr_lines >= warning_count),
+    audio_sha256 TEXT,
+    file_size INTEGER,
+    modified_ns INTEGER,
+    observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (track_file,model_id,model_key)
+);
+-- Text is separate from counts to preserve older guard observations and make
+-- absence of message capture distinguishable from an observed empty list.
+CREATE TABLE IF NOT EXISTS feature_decode_messages (
+    track_file TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    warning_messages_json TEXT NOT NULL,
+    other_stderr_messages_json TEXT NOT NULL,
+    warning_messages_omitted INTEGER NOT NULL CHECK(warning_messages_omitted >= 0),
+    other_stderr_messages_omitted INTEGER NOT NULL CHECK(other_stderr_messages_omitted >= 0),
+    PRIMARY KEY (track_file,model_id,model_key),
+    FOREIGN KEY (track_file,model_id,model_key)
+        REFERENCES feature_decode_diagnostics(track_file,model_id,model_key) ON DELETE CASCADE
+);
 "#;
 
 fn schema_version(conn: &Connection) -> Result<i64> {
@@ -88,7 +118,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
     let other_tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table'
            AND name NOT LIKE 'sqlite_%'
-           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state')",
+           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics', 'feature_decode_messages', 'analysis_runs', 'analysis_attempts', 'feature_attempt_links', 'feature_retired_tracks')",
         [],
         |row| row.get(0),
     )?;
@@ -100,6 +130,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
         bail!("Unsupported mood.db schema version {version} (expected {SCHEMA_VERSION})");
     }
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(crate::scan_history::SCHEMA)?;
     if version < SCHEMA_VERSION {
         // All legacy Mood rows and their scan snapshots remain unchanged.
         // The feature tables are additive and keep independent model rows.

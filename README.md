@@ -1,5 +1,7 @@
 # Essentia Analyser
 
+Experimental decoder-warning guard: see [per-track native decoder diagnostics and retry policy](docs/native-decoder-warning-guard.md). This branch retains compatibility with the existing verified EFW1 worker bundle.
+
 Portable offline **Rust + original Essentia C++ audio feature analyser**. This is the dedicated application repository extracted from [`bliss-mood-poc`](https://github.com/chrober/bliss-mood-poc). The latter remains an independent research and experiment laboratory (WP1 General Metric, WP2 Personal Metric, WP3 Bliss↔Essentia relationships).
 
 ## Mission: free and open source for the Lyrion community
@@ -51,3 +53,5 @@ The previous `.github/workflows` are **not automatically enabled** here. The new
 | [`lms-guidance-essentia`](https://github.com/chrober/lms-guidance-essentia) | Lyrion installation/provider UI (not implemented yet) |
 
 **Cutover policy:** Develop application fixes here *after* accepting extraction parity; keep historical research reproducible in `bliss-mood-poc` without deleting its old scanner source. A compatible sidecar format is a versioned data contract, not a reason to couple the two Cargo build graphs.
+
+Opt-in reanalysis and analysis-attempt provenance: see [analysis provenance and reanalysis](docs/analysis-provenance-reanalysis.md). An analyser/profile update is not permission to automatically replace existing results.

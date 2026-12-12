@@ -1,9 +1,11 @@
 mod preprocess;
 mod audio_decode;
 mod storage;
+mod source_guard;
 mod engine;
 mod batch;
 mod features;
+mod scan_history;
 mod song_embedding;
 mod essentia_worker;
 mod feature_lookup;
@@ -103,6 +105,10 @@ enum Action {
         /// Hard wall-clock limit per C++ worker request, including first handshake.
         #[arg(long, default_value_t = 900)]
         essentia_timeout_seconds: u64,
+        /// Isolate native decoder diagnostics per song; reject or explicitly accept warned audio.
+        /// Omission retains legacy persistent-worker behavior.
+        #[arg(long, value_parser = ["reject", "accept"])]
+        decoder_warning_policy: Option<String>,
         #[arg(long)]
         max_patches: Option<usize>,
         #[arg(long, default_value_t = 1)]
@@ -140,6 +146,13 @@ enum Action {
         source_root: Option<PathBuf>,
         #[arg(long)]
         only_track: Option<String>,
+        /// Explicitly select a reanalysis cohort; never inferred from an analyser upgrade.
+        #[arg(long, value_parser = ["warned", "failed", "incompatible", "all"])]
+        reanalyse: Option<String>,
+        /// Separately authorize replacing rows under a different model fingerprint.
+        /// May produce mixed profiles until an explicitly selected migration completes.
+        #[arg(long, requires = "reanalyse")]
+        allow_profile_migration: bool,
         /// Maximum newly attempted tracks (successful or failed).
         #[arg(long)]
         max_new: Option<usize>,
@@ -160,6 +173,10 @@ enum Action {
         /// Hard wall-clock limit per native worker song/handshake (1..7200 seconds).
         #[arg(long, default_value_t = 900)]
         essentia_timeout_seconds: u64,
+        /// Isolate native decoder diagnostics per song; reject or explicitly accept warned audio.
+        /// Omission retains legacy persistent-worker behavior.
+        #[arg(long, value_parser = ["reject", "accept"])]
+        decoder_warning_policy: Option<String>,
         /// Optional Windows process priority, independent of fixed workers.
         /// Also applies to native Essentia children through CreateProcess flags.
         #[arg(long, value_parser = ["normal", "below-normal", "above-normal"])]
@@ -380,8 +397,18 @@ fn main() -> Result<()> {
             if db.is_some() != track_key.is_some() {
                 bail!("--db and --track-key must be specified together");
             }
-            let report = analyze(&source, &models_dir, max_patches, threads)?;
+            let (report, evidence) = if db.is_some() {
+                let (report, proof) = source_guard::analyse_checked(&source, None,
+                    || analyze(&source, &models_dir, max_patches, threads),
+                    |r| r.audio_sha256.clone(),
+                )?;
+                (report, Some(proof))
+            } else {
+                (analyze(&source, &models_dir, max_patches, threads)?, None)
+            };
             if let (Some(db_path), Some(key)) = (db.as_deref(), track_key.as_deref()) {
+                evidence.as_ref().context("Missing source stability evidence")?
+                    .verify_still_current(None)?;
                 storage::persist(db_path, key, &report)?;
             }
             if json {
@@ -401,25 +428,38 @@ fn main() -> Result<()> {
         }
         Action::AnalyzeFeatures {
             source, models_dir, registry, models, audio_backend,
-            essentia_worker, essentia_timeout_seconds, max_patches, threads, json, db, track_key,
+            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, max_patches, threads, json, db, track_key,
         } => {
             if db.is_some() != track_key.is_some() {
                 bail!("--db and --track-key must be specified together");
             }
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
-            )?;
+            )?.with_decoder_policy(decoder_warning_policy.as_deref())?;
             let mut profiles = features::load_profiles(&models_dir, registry.as_deref(), &models)?;
             features::retarget_profiles(&mut profiles, &backend)?;
             let mut engine = features::FeatureEngine::with_backend(profiles, threads, &backend)?;
-            let report = engine.analyze(&source, max_patches)?;
+            let (report, evidence) = if db.is_some() {
+                let (report, proof) = source_guard::analyse_checked(&source, None,
+                    || engine.analyze(&source, max_patches),
+                    |r| r.audio_sha256.clone(),
+                )?;
+                (report, Some(proof))
+            } else {
+                (engine.analyze(&source, max_patches)?, None)
+            };
             if let (Some(db), Some(key)) = (db.as_deref(), track_key.as_deref()) {
+                evidence.as_ref().context("Missing source stability evidence")?
+                    .verify_still_current(None)?;
                 features::persist(db, key, &report, None)?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{} patches: {}", report.patches_analyzed, report.audio_path);
+                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0) {
+                    eprintln!("NATIVE STDERR {}: {} AudioLoader warning/error line(s){}", report.audio_path, d.warning_count, d.console_messages());
+                }
                 for (id, result) in &report.classifications {
                     println!("[{id}] {}", result.capability);
                     let mut sorted: Vec<_> = result.scores.iter().collect();
@@ -433,8 +473,8 @@ fn main() -> Result<()> {
         }
         Action::ScanFeatures {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
-            source_root, only_track, max_new, max_errors, threads, workers,
-            audio_backend, essentia_worker, essentia_timeout_seconds,
+            source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
+            audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
             priority, dry_run, json,
         } => {
             if tracks_file.is_some() && library_root.is_some() {
@@ -449,7 +489,7 @@ fn main() -> Result<()> {
             )?;
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
-            )?;
+            )?.with_decoder_policy(decoder_warning_policy.as_deref())?;
             let mut summary = features::scan(features::ScanOptions {
                 bliss_db: bliss_db.as_deref(), tracks_file: tracks_file.as_deref(),
                 embedding_dir: embedding_dir.as_deref(),
@@ -458,6 +498,7 @@ fn main() -> Result<()> {
                 source_root: source_root.as_deref(),
                 library_root: library_root.as_deref(),
                 only_track: only_track.as_deref(),
+                reanalyse: reanalyse.as_deref(), allow_profile_migration, requested_priority: priority.as_deref(),
                 max_new, max_errors, threads, workers: worker_count,
                 dry_run, backend,
             })?;
@@ -586,6 +627,29 @@ mod manifest_cli_tests {
             "--db", "features.db",
         ]).unwrap();
         assert!(matches!(cli.action, Action::ScanFeatures { workers, .. } if workers == "1"));
+    }
+
+    #[test]
+    fn feature_reanalysis_requires_explicit_selection() {
+        let base = ["essentia-analyser","scan-features","--bliss-db","catalog.db","--db","features.db"];
+        let cli = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { reanalyse: None, allow_profile_migration: false, .. }));
+        let mut migration = base.to_vec();
+        migration.push("--allow-profile-migration");
+        assert!(Cli::try_parse_from(migration).is_err());
+        let mut migration = base.to_vec();
+        migration.extend(["--reanalyse","warned","--allow-profile-migration"]);
+        let cli = Cli::try_parse_from(migration).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { allow_profile_migration: true, .. }));
+        for mode in ["warned","failed","incompatible","all"] {
+            let mut args = base.to_vec();
+            args.extend(["--reanalyse",mode,"--dry-run"]);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.action, Action::ScanFeatures { reanalyse: Some(ref m), dry_run: true, .. } if m == mode));
+        }
+        let mut args = base.to_vec();
+        args.extend(["--reanalyse","automatic"]);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]

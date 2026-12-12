@@ -81,5 +81,12 @@ int main() {
             }
         }
         std::cout.flush();
+        // Deliberately late stderr: it can arrive after the binary response.
+        if (path.find("decode-warning") != std::string::npos) {
+            std::cerr << "[mp3 @ fixture] original FFmpeg detail\n";
+            std::cerr << "[ WARNING  ] AudioLoader: avcodec_send_packet error: Invalid data\n";
+            std::cerr << "[ WARNING  ] AudioLoader: avcodec_receive_frame error: Invalid data\n";
+            std::cerr.flush();
+        }
     }
 }
