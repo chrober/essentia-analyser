@@ -77,3 +77,7 @@ Experimental native PCM streaming: `--native-pcm-streaming` selects the validate
 ### Windows scan scheduling priority
 
 `scan-features --priority` accepts `low` (Windows Idle), `below-normal`, `normal`, `above-normal`, and `high` (Windows High). Explicit selection applies to the scanner and its native Essentia children, with actual Windows classes checked after launch. `low` is reported as requested `low` and effective class `idle`. The `scripts/start-guidance-library-scan.ps1` wrapper accepts the same values. High priority can make other applications less responsive under CPU contention; it does not change worker count or analysis results. Realtime priority is intentionally unsupported. Omitting the flag retains existing scheduling (auto uses below-normal; fixed workers leave the scanner priority unchanged). The option remains Windows-only; dry-run does not change scheduling.
+
+### Standalone music folder discovery
+
+`scan-features --source-root <music-directory> --db <features.db>` discovers audio recursively when neither `--bliss-db` nor `--tracks-file` is specified. Bliss and explicit manifests remain supported. See [filesystem discovery](docs/filesystem-library-discovery.md). Existing relative keys and profile checks remain unchanged. No absent tracks are deleted or automatically relinked.

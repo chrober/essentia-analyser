@@ -4,6 +4,7 @@ mod storage;
 mod source_guard;
 mod engine;
 mod batch;
+mod library_discovery;
 mod features;
 mod scan_history;
 mod profile_identity;
@@ -138,12 +139,15 @@ enum Action {
     },
     /// Incremental, model-independent sidecar analysis; legacy mood_tracks remain untouched.
     ScanFeatures {
-        /// Read exactly one of --bliss-db or --tracks-file.
-        #[arg(long, conflicts_with = "tracks_file", required_unless_present = "tracks_file")]
+        /// Optional Bliss catalogue instead of recursive filesystem discovery.
+        #[arg(long, conflicts_with = "tracks_file", required_unless_present_any = ["tracks_file", "source_root"])]
         bliss_db: Option<PathBuf>,
         /// UTF-8 newline-delimited source-relative track identities, no Bliss DB needed.
         #[arg(long, conflicts_with = "bliss_db", requires = "source_root")]
         tracks_file: Option<PathBuf>,
+        /// Exclude an exact source-relative file or directory (repeatable, forward slashes; filesystem mode only).
+        #[arg(long, conflicts_with_all = ["bliss_db", "tracks_file"], requires = "source_root")]
+        exclude: Vec<String>,
         /// Private directory of opaque, versioned 1280D song embedding JSON exports.
         /// Available only for explicit manifests and never in dry-run.
         #[arg(long, requires = "tracks_file")]
@@ -156,8 +160,9 @@ enum Action {
         registry: Option<PathBuf>,
         #[arg(long, default_value = "moodtheme,genre")]
         models: String,
-        #[arg(long, requires = "source_root")]
+        #[arg(long, requires_all = ["source_root", "bliss_db"])]
         library_root: Option<String>,
+        /// Music directory; recursively discovered when no catalogue or manifest is supplied.
         #[arg(long)]
         source_root: Option<PathBuf>,
         #[arg(long)]
@@ -562,7 +567,7 @@ fn main() -> Result<()> {
             }
         }
         Action::ScanFeatures {
-            bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
+            bliss_db, tracks_file, exclude, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming,
             priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
@@ -575,7 +580,7 @@ fn main() -> Result<()> {
             progress.set_events(scan_events::ScanEvents::new(progress_events.as_deref(),lms_notify_port,progress_run_id.as_deref(),dry_run)?);
             progress.event_phase("initializing");
             let result = (|| -> Result<()> {
-            if tracks_file.is_some() && library_root.is_some() {
+            if bliss_db.is_none() && library_root.is_some() {
                 bail!("--library-root is only supported with --bliss-db");
             }
             let (worker_count, is_auto) = parallel::worker_count(&workers)?;
@@ -594,6 +599,7 @@ fn main() -> Result<()> {
             )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?.with_pcm_streaming(native_pcm_streaming)?;
             let mut summary = features::scan(features::ScanOptions {
                 bliss_db: bliss_db.as_deref(), tracks_file: tracks_file.as_deref(),
+                excludes: &exclude,
                 embedding_dir: embedding_dir.as_deref(),
                 db: &db, models_dir: &models_dir,
                 registry: registry.as_deref(), models: &models,
@@ -821,6 +827,13 @@ mod manifest_cli_tests {
 
     #[test]
     fn source_selection_is_exclusive_and_manifest_requires_root() {
+        let cli = Cli::try_parse_from(["essentia-analyser","scan-features","--source-root","music","--db","features.db","--exclude","Artist/Album","--exclude","Ignore"]).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { bliss_db:None, tracks_file:None, ref exclude, .. } if exclude.len()==2));
+        for extra in [vec!["--bliss-db","bliss.db","--exclude","x"], vec!["--tracks-file","tracks.txt","--exclude","x"], vec!["--library-root","/old"]] {
+            let mut args=vec!["essentia-analyser","scan-features","--source-root","music","--db","features.db"];
+            args.extend(extra);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
         let valid = Cli::try_parse_from([
             "essentia-analyser", "scan-features", "--tracks-file", "cohort.txt",
             "--source-root", "music", "--db", "features.db",
