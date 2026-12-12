@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import struct
@@ -12,7 +13,7 @@ from compare_profile_parity_evidence import compare, digest, HEADS, PIPELINE, NA
 
 # Use actual table/column names and v3 run recipe layout; no production data.
 def fixture(path, candidate=False, drift=None):
-    with sqlite3.connect(path) as c:
+    with closing(sqlite3.connect(path)) as c, c:
         c.executescript('''
         PRAGMA user_version=3;
         CREATE TABLE feature_models(model_key TEXT PRIMARY KEY,embedding_model TEXT,
