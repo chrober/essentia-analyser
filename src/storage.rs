@@ -118,7 +118,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
     let other_tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table'
            AND name NOT LIKE 'sqlite_%'
-           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics', 'feature_decode_messages')",
+           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics', 'feature_decode_messages', 'analysis_runs', 'analysis_attempts', 'feature_attempt_links')",
         [],
         |row| row.get(0),
     )?;
@@ -130,6 +130,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
         bail!("Unsupported mood.db schema version {version} (expected {SCHEMA_VERSION})");
     }
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(crate::scan_history::SCHEMA)?;
     if version < SCHEMA_VERSION {
         // All legacy Mood rows and their scan snapshots remain unchanged.
         // The feature tables are additive and keep independent model rows.

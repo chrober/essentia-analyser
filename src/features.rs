@@ -465,6 +465,13 @@ fn persist_into(
     conn: &mut Connection, track_key: &str, report: &FeatureReport,
     state: Option<(i64, i64)>,
 ) -> Result<()> {
+    persist_with_history(conn, track_key, report, state, None)
+}
+
+fn persist_with_history(
+    conn: &mut Connection, track_key: &str, report: &FeatureReport,
+    state: Option<(i64,i64)>, run_id: Option<i64>,
+) -> Result<()> {
     if track_key.is_empty() || track_key.trim() != track_key || track_key.contains('\0') {
         bail!("Invalid exact Bliss track key");
     }
@@ -483,7 +490,21 @@ fn persist_into(
         _ => bail!("Missing, inconsistent or rejected decoder diagnostics in feature report"),
     }
     let tx = conn.transaction()?;
+    let attempt = run_id.map(|run_id| crate::scan_history::record(
+        &tx, run_id, track_key, state, "success",
+        Some(crate::scan_history::SuccessEvidence {
+            audio_sha256: &report.audio_sha256, patches_analyzed: report.patches_analyzed,
+            diagnostics: report.decoder_diagnostics.as_ref(),
+        }), None,
+    )).transpose()?;
     for (id, classifier) in &report.classifications {
+        // Standalone writes have unknown run provenance, not stale links.
+        tx.execute("DELETE FROM feature_attempt_links WHERE track_file=?1 AND model_id=?2",
+            params![track_key,id])?;
+        if let Some(attempt_id) = attempt {
+            tx.execute("INSERT INTO feature_attempt_links(track_file,model_id,attempt_id) VALUES(?1,?2,?3)",
+                params![track_key,id,attempt_id])?;
+        }
         if classifier.aggregation != classifier.output_type.aggregation() {
             bail!("Output type/aggregation mismatch for {id}");
         }
@@ -591,6 +612,9 @@ fn record_decoder_rejection(
         // Never allow an older feature row with this exact guarded model
         // identity to be presented as a successfully verified retry.
         // Leave rows from other models/policies and the input library alone.
+        tx.execute("DELETE FROM feature_attempt_links WHERE track_file=?1 AND model_id=?2
+            AND EXISTS(SELECT 1 FROM feature_tracks WHERE track_file=?1 AND model_id=?2 AND model_key=?3)",
+            params![track,profile.descriptor.id,profile.model_key])?;
         tx.execute("DELETE FROM feature_tracks WHERE track_file=?1 AND model_id=?2 AND model_key=?3",
             params![track, profile.descriptor.id, profile.model_key])?;
     }
@@ -625,6 +649,8 @@ pub struct ScanSummary {
     bliss_tracks: usize,
     checked: usize,
     up_to_date: usize,
+    retained_failed: usize,
+    selection_skipped: usize,
     pending: usize,
     analyzed: usize,
     missing_files: usize,
@@ -773,6 +799,8 @@ pub struct ScanOptions<'a> {
     pub source_root: Option<&'a Path>,
     pub library_root: Option<&'a str>,
     pub only_track: Option<&'a str>,
+    pub reanalyse: Option<&'a str>,
+    pub requested_priority: Option<&'a str>,
     pub max_new: Option<usize>,
     pub max_errors: usize,
     pub threads: usize,
@@ -902,7 +930,7 @@ fn persist_scan_output(
     conn: &mut Connection, track: &str, state: (i64, i64),
     report: &FeatureReport,
     embedding: Option<crate::song_embedding::SongEmbedding>,
-    embedding_dir: Option<&Path>,
+    embedding_dir: Option<&Path>, run_id: i64,
 ) -> Result<()> {
     if let Some(dir) = embedding_dir {
         let mut embedding = embedding.context("Requested 1280D embedding was not returned")?;
@@ -911,7 +939,153 @@ fn persist_scan_output(
             &crate::song_embedding::track_output_path(dir, track), &embedding,
         )?;
     }
-    persist_into(conn, track, report, Some(state))
+    persist_with_history(conn, track, report, Some(state), Some(run_id))
+}
+
+/// Keep fingerprint checks strict for consumers. A new profile is not permission
+/// to replace existing rows or to silently create a mixed-profile library.
+fn profile_conflicts(conn: &Connection, profiles: &[Profile]) -> Result<usize> {
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_,i64>(0))? < 3 {
+        return Ok(0);
+    }
+    let mut tracks = HashSet::new();
+    for p in profiles {
+        let mut stmt = conn.prepare(
+            "SELECT track_file FROM feature_tracks WHERE model_id=?1 AND model_key<>?2"
+        )?;
+        for key in stmt.query_map(params![p.descriptor.id,p.model_key], |r| r.get::<_,String>(0))? {
+            tracks.insert(key?);
+        }
+    }
+    Ok(tracks.len())
+}
+
+fn check_profile_gate(conn: &Connection, profiles: &[Profile], reanalyse: Option<&str>) -> Result<()> {
+    let count = profile_conflicts(conn, profiles)?;
+    if count > 0 {
+        if reanalyse.is_none() {
+            bail!("{count} tracks use different analysis fingerprints. Existing results retained; no implicit reanalysis or mixed-profile writes. Use a separate database or explicitly select --reanalyse incompatible (preview with --dry-run).");
+        }
+        eprintln!("PROFILE MIGRATION OPT-IN: {count} tracks have different fingerprints; readers must pin exact model keys during partial migration");
+    }
+    Ok(())
+}
+
+fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profile]) -> Result<i64> {
+    let keys = profiles.iter().map(|p| (p.descriptor.id.clone(),p.model_key.clone())).collect();
+    let timeout = match &options.backend {
+        BackendChoice::Essentia { timeout_seconds, .. } => Some(*timeout_seconds),
+        BackendChoice::Rust => None,
+    };
+    let settings = serde_json::json!({
+        "preprocessing_version": options.backend.preprocessing(),
+        "native_worker_sha256": options.backend.worker_hash(),
+        "native_deployment_sha256": options.backend.deployment_hash(),
+        "native_timeout_seconds": timeout,
+        "workers": options.workers,
+        "threads": options.threads,
+        "requested_priority": options.requested_priority,
+        "max_new": options.max_new,
+        "max_errors": options.max_errors,
+        "reanalyse": options.reanalyse,
+        "embedding_export": options.embedding_dir.is_some(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    });
+    crate::scan_history::start_run(conn, &settings, &keys)
+}
+
+fn select_reanalysis(
+    conn: Option<&Connection>, track: &str, profiles: &[Profile], mode: Option<&str>,
+) -> Result<bool> {
+    let Some(mode) = mode else { return Ok(true); };
+    if mode == "all" { return Ok(true); }
+    let Some(conn) = conn else { return Ok(false); };
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_,i64>(0))? < 3 {
+        return Ok(false);
+    }
+    if mode == "failed" {
+        let ids: Vec<_> = profiles.iter().map(|p| p.descriptor.id.as_str()).collect();
+        if crate::scan_history::latest_failure(conn, track, &ids)?.is_some() { return Ok(true); }
+    }
+    let has_diagnostics = conn.query_row(
+        "SELECT COUNT(*)=1 FROM sqlite_master WHERE type='table' AND name='feature_decode_diagnostics'",
+        [], |r| r.get::<_,bool>(0),
+    )?;
+    for p in profiles {
+        let id = &p.descriptor.id;
+        let found: bool = match mode {
+            "incompatible" => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feature_tracks WHERE track_file=?1 AND model_id=?2 AND model_key<>?3)",
+                params![track,id,p.model_key], |r| r.get(0),
+            )?,
+            "warned" if has_diagnostics => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feature_tracks t JOIN feature_decode_diagnostics d
+                 ON d.track_file=t.track_file AND d.model_id=t.model_id AND d.model_key=t.model_key AND d.audio_sha256=t.audio_sha256
+                 WHERE t.track_file=?1 AND t.model_id=?2 AND d.warning_count>0 AND d.status='accepted')",
+                params![track,id], |r| r.get(0),
+            )?,
+            "failed" if has_diagnostics => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feature_decode_diagnostics d WHERE d.track_file=?1
+                 AND d.model_id=?2 AND d.status='rejected'
+                 AND NOT EXISTS(SELECT 1 FROM feature_tracks t WHERE t.track_file=d.track_file AND t.model_id=d.model_id))",
+                params![track,id], |r| r.get(0),
+            )?,
+            _ => false,
+        };
+        if found { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// No explicit reanalysis selection: reuse unchanged results even if newly
+/// added quality fields are missing. Missing provenance is not a clean observation.
+fn skip_incremental(
+    conn: &Connection, track: &str, profiles: &[Profile], state: (i64,i64),
+    embedding_dir: Option<&Path>, preprocessing: &str,
+) -> Result<(bool,bool)> {
+    if embedding_dir.is_some() {
+        return Ok((is_scan_complete(conn,track,profiles,state,embedding_dir,preprocessing)?,false));
+    }
+    if is_current(conn,track,profiles,state)? { return Ok((true,false)); }
+    if conn.pragma_query_value(None, "user_version", |r| r.get::<_,i64>(0))? < 3 {
+        return Ok((false,false));
+    }
+    // A standalone/legacy feature with unknown source state is retained rather
+    // than silently treated as a changed file.
+    let mut retained = true;
+    for p in profiles {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feature_tracks t LEFT JOIN feature_track_state s
+             ON s.track_file=t.track_file AND s.model_id=t.model_id
+             WHERE t.track_file=?1 AND t.model_id=?2 AND t.model_key=?3
+             AND (s.track_file IS NULL OR (s.model_key=?3 AND s.file_size=?4 AND s.modified_ns=?5)))",
+            params![track,p.descriptor.id,p.model_key,state.0,state.1], |r| r.get(0),
+        )?;
+        retained &= exists;
+    }
+    if retained { return Ok((true,false)); }
+    let ids: Vec<_> = profiles.iter().map(|p| p.descriptor.id.as_str()).collect();
+    let failed = crate::scan_history::latest_failure(conn,track,&ids)? == Some(Some(state));
+    Ok((failed,failed))
+}
+
+fn record_scan_failure(
+    conn: &mut Connection, run_id: i64, track: &str, state: (i64,i64),
+    profiles: &[Profile], error: &anyhow::Error,
+) -> Result<bool> {
+    crate::scan_history::record(conn,run_id,track,Some(state),"analysis_failed",None,Some(error))?;
+    let rejected = error.downcast_ref::<crate::essentia_worker::DecoderRejected>().is_some();
+    if rejected {
+        // The history retains rejection evidence without destroying an earlier
+        // successful vector or its producing diagnostic record.
+        let existing: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM feature_tracks WHERE track_file=?1)",
+            [track], |r| r.get(0),
+        )?;
+        if !existing { record_decoder_rejection(conn,track,state,profiles,error)?; }
+    }
+    Ok(rejected)
 }
 
 pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
@@ -919,7 +1093,6 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
     if options.threads == 0 || options.max_new == Some(0) || options.max_errors == 0 {
         bail!("--threads, --max-new and --max-errors must be positive");
     }
-    let tracks = selected_tracks(&options)?;
     if let Some(out) = options.embedding_dir {
         if options.tracks_file.is_none() || options.dry_run {
             bail!("--embedding-dir requires --tracks-file and forbids --dry-run");
@@ -936,6 +1109,11 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
     }
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
+    // Cheap database-only check before NAS manifest path validation.
+    if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
+        check_profile_gate(&conn,&profiles,options.reanalyse)?;
+    }
+    let tracks = selected_tracks(&options)?;
     let cpu_cap = crate::parallel::available_worker_capacity();
     if !options.dry_run && (options.workers == 0 || options.workers > cpu_cap) {
         bail!("Worker count must be within 1..={cpu_cap} logical CPUs available to this process");
@@ -951,12 +1129,15 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
     } else {
         Some(storage::open_scan_db(options.db)?)
     };
+    let run_id = if options.dry_run { None } else {
+        Some(start_history(conn.as_ref().expect("writable database"), &options, &profiles)?)
+    };
     let mut engine = None;
     let mut summary = ScanSummary {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: if options.dry_run { 0 } else { 1 },
         bliss_tracks: tracks.len(),
-        checked: 0, up_to_date: 0, pending: 0, analyzed: 0,
+        checked: 0, up_to_date: 0, retained_failed: 0, selection_skipped: 0, pending: 0, analyzed: 0,
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
@@ -975,11 +1156,18 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                 summary.analyzed, summary.pending);
         }
         summary.checked += 1;
+        if !select_reanalysis(conn.as_ref(), &track, &profiles, options.reanalyse)? {
+            summary.selection_skipped += 1;
+            continue;
+        }
         let path = match crate::batch::source_path(
             &track, options.library_root, options.source_root,
         ) {
             Ok(path) => path,
             Err(e) => {
+                if let Some(run_id) = run_id {
+                    crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"mapping_failed",None,Some(&e))?;
+                }
                 summary.failures += 1;
                 eprintln!("MAPPING ERROR {track}: {e:#}");
                 continue;
@@ -988,17 +1176,22 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         let state = match crate::batch::file_stat(&path) {
             Ok(stat) => stat,
             Err(error) => {
+                if let Some(run_id) = run_id {
+                    crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"source_unavailable",None,Some(&error))?;
+                }
                 summary.missing_files += 1;
                 eprintln!("SOURCE UNAVAILABLE {}: {error:#}", path.display());
                 continue;
             }
         };
-        if conn.as_ref().map(|db| is_scan_complete(
-            db, &track, &profiles, state, options.embedding_dir,
-            options.backend.preprocessing(),
-        )).transpose()?.unwrap_or(false) {
-            summary.up_to_date += 1;
-            continue;
+        if options.reanalyse.is_none() {
+            let (skip,failed) = conn.as_ref().map(|db| skip_incremental(
+                db,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
+            )).transpose()?.unwrap_or((false,false));
+            if skip {
+                if failed { summary.retained_failed += 1; } else { summary.up_to_date += 1; }
+                continue;
+            }
         }
         summary.pending += 1;
         if options.dry_run { continue; }
@@ -1025,7 +1218,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
             evidence.verify_still_current(Some(state))?;
             persist_scan_output(
                 conn.as_mut().expect("writable feature database"), &track, state,
-                &report, engine.take_song_embedding(), options.embedding_dir,
+                &report, engine.take_song_embedding(), options.embedding_dir, run_id.unwrap(),
             )?;
             Ok(report.decoder_diagnostics)
         });
@@ -1043,8 +1236,8 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
                 eprintln!("ANALYZED {} ({}/{})", track, summary.analyzed, summary.pending);
             }
             Err(error) => {
-                if record_decoder_rejection(conn.as_mut().expect("writable feature database"),
-                    &track, state, &profiles, &error)? {
+                if record_scan_failure(conn.as_mut().expect("writable feature database"),
+                    run_id.unwrap(), &track, state, &profiles, &error)? {
                     summary.decoder_rejected += 1;
                 }
                 summary.failures += 1;
@@ -1073,6 +1266,7 @@ struct CompletionPolicy<'a> {
     expected: Option<usize>,
     embedding_dir: Option<&'a Path>,
     profiles: &'a [Profile],
+    run_id: i64,
 }
 
 fn save_completion(
@@ -1088,7 +1282,7 @@ fn save_completion(
         Ok((report, embedding, evidence)) => match evidence
             .verify_still_current(Some(job.state))
             .and_then(|()| persist_scan_output(
-                conn, &job.track, job.state, &report, embedding, policy.embedding_dir,
+                conn, &job.track, job.state, &report, embedding, policy.embedding_dir, policy.run_id,
             ))
         {
             Ok(()) => {
@@ -1110,12 +1304,13 @@ fn save_completion(
                 }
             }
             Err(err) => {
+                crate::scan_history::record(conn,policy.run_id,&job.track,Some(job.state),"storage_failed",None,Some(&err))?;
                 summary.failures += 1;
                 eprintln!("STORAGE FAILED {}: {err:#}", job.track);
             }
         },
         Err(err) => {
-            if record_decoder_rejection(conn, &job.track, job.state, policy.profiles, &err)? {
+            if record_scan_failure(conn, policy.run_id, &job.track, job.state, policy.profiles, &err)? {
                 summary.decoder_rejected += 1;
             }
             summary.failures += 1;
@@ -1140,6 +1335,7 @@ fn scan_parallel(
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut conn = storage::open_scan_db(options.db)?;
+    let run_id = start_history(&conn,&options,&profiles)?;
     // Scan capacity is fixed at startup, independent of the number of
     // remaining songs or temporarily idle workers.
     let pool_size = options.workers.min(tracks.len()).max(1);
@@ -1157,7 +1353,7 @@ fn scan_parallel(
     let mut summary = ScanSummary {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: pool_size, bliss_tracks: tracks.len(),
-        checked: 0, up_to_date: 0, pending: 0, analyzed: 0,
+        checked: 0, up_to_date: 0, retained_failed: 0, selection_skipped: 0, pending: 0, analyzed: 0,
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
@@ -1234,11 +1430,16 @@ fn scan_parallel(
                 break;
             }
             summary.checked += 1;
+            if !select_reanalysis(Some(&conn), &track, &profiles, options.reanalyse)? {
+                summary.selection_skipped += 1;
+                continue;
+            }
             let path = match crate::batch::source_path(
                 &track, options.library_root, options.source_root,
             ) {
                 Ok(path) => path,
                 Err(err) => {
+                    crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;
                     summary.failures += 1;
                     eprintln!("MAPPING ERROR {track}: {err:#}");
                     continue;
@@ -1247,17 +1448,20 @@ fn scan_parallel(
             let state = match crate::batch::file_stat(&path) {
                 Ok(state) => state,
                 Err(err) => {
+                    crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;
                     summary.missing_files += 1;
                     eprintln!("SOURCE UNAVAILABLE {}: {err:#}", path.display());
                     continue;
                 }
             };
-            if is_scan_complete(
-                &conn, &track, &profiles, state, options.embedding_dir,
-                options.backend.preprocessing(),
-            )? {
-                summary.up_to_date += 1;
-                continue;
+            if options.reanalyse.is_none() {
+                let (skip,failed) = skip_incremental(
+                    &conn,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
+                )?;
+                if skip {
+                    if failed { summary.retained_failed += 1; } else { summary.up_to_date += 1; }
+                    continue;
+                }
             }
             // Do not scan ahead of the active concurrency limit; always
             // receive and persist a result before scheduling another song.
@@ -1265,7 +1469,7 @@ fn scan_parallel(
                 let failures_before = summary.failures;
                 save_completion(
                     &result_rx, &mut conn, &mut summary, &mut diagnostics,
-                    &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles },
+                    &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles, run_id },
                 )?;
                 in_flight -= 1;
                 if summary.failures > failures_before {
@@ -1275,7 +1479,7 @@ fn scan_parallel(
                     while in_flight > 0 {
                         save_completion(
                             &result_rx, &mut conn, &mut summary, &mut diagnostics,
-                            &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles },
+                            &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles, run_id },
                         )?;
                         in_flight -= 1;
                     }
@@ -1300,7 +1504,7 @@ fn scan_parallel(
         while in_flight > 0 {
             save_completion(
                 &result_rx, &mut conn, &mut summary, &mut diagnostics,
-                &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles },
+                &mut monitor, CompletionPolicy { expected: options.max_new, embedding_dir: options.embedding_dir, profiles: &profiles, run_id },
             )?;
             in_flight -= 1;
         }
@@ -1344,6 +1548,7 @@ mod tests {
             only_track: None, max_new: None, max_errors: 5,
             threads: 1, workers: 2, dry_run: true,
             backend: BackendChoice::Rust,
+            reanalyse: None, requested_priority: None,
         };
         // Missing audio is a scanner-stage error, not silently lost in the manifest.
         assert_eq!(selected_tracks(&options).unwrap(),
@@ -1381,6 +1586,7 @@ mod tests {
             library_root: None, only_track: None, max_new: None,
             max_errors: 5, threads: 1, workers: 2, dry_run: true,
             backend: BackendChoice::Rust,
+            reanalyse: None, requested_priority: None,
         };
         assert!(selected_tracks(&options).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

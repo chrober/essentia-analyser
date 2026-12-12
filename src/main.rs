@@ -5,6 +5,7 @@ mod source_guard;
 mod engine;
 mod batch;
 mod features;
+mod scan_history;
 mod song_embedding;
 mod essentia_worker;
 mod feature_lookup;
@@ -145,6 +146,9 @@ enum Action {
         source_root: Option<PathBuf>,
         #[arg(long)]
         only_track: Option<String>,
+        /// Explicitly select a reanalysis cohort; never inferred from an analyser upgrade.
+        #[arg(long, value_parser = ["warned", "failed", "incompatible", "all"])]
+        reanalyse: Option<String>,
         /// Maximum newly attempted tracks (successful or failed).
         #[arg(long)]
         max_new: Option<usize>,
@@ -465,7 +469,7 @@ fn main() -> Result<()> {
         }
         Action::ScanFeatures {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
-            source_root, only_track, max_new, max_errors, threads, workers,
+            source_root, only_track, reanalyse, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
             priority, dry_run, json,
         } => {
@@ -490,6 +494,7 @@ fn main() -> Result<()> {
                 source_root: source_root.as_deref(),
                 library_root: library_root.as_deref(),
                 only_track: only_track.as_deref(),
+                reanalyse: reanalyse.as_deref(), requested_priority: priority.as_deref(),
                 max_new, max_errors, threads, workers: worker_count,
                 dry_run, backend,
             })?;
