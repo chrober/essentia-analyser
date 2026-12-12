@@ -74,3 +74,29 @@ The native prototype is not yet compiled against original Essentia in this
 branch and does not establish bounded memory for the upstream library.
 The private Windows stage-one build is independent and remains pinned to
 the PR #17 source. No public binary distribution is approved.
+
+
+## Controlled Windows native memory measurement
+
+Use `scripts/benchmark_native_pcm_streaming_windows.py --worker <verified-worker> --report <private-report.json>`.
+Default durations are 5, 20 and 40 minutes of deterministic 16 kHz mono
+PCM; three fresh processes per mode/duration, alternating buffered/streaming
+order. Identical worker binary, input, patch transport, full patch count
+and exact Mel digest are required for every trial. This measures the PCM
+stage separately from the already changed Mel ring and Rust aggregation.
+The harness reads Windows PSAPI peak working-set and peak pagefile/commit
+counters during process lifetime every 25 ms and retains the largest
+successfully observed kernel peaks. It aborts on inadequate samples,
+timeout, invalid terminal or numerical mismatch. Median values, raw
+trials, wall time and observed bytes/minute growth are reported.
+
+This is a native-only microbenchmark, not a scanner process-tree benchmark,
+nor a promise of constant upstream memory. Peak counters sampled before
+exit are lower bounds; elapsed times include wire output to local disk,
+not ONNX inference. File-cache effects, allocator variation, and other
+runner activity can affect timings. Do not equate private commit with
+resident RAM. No arbitrary hardware-specific numerical pass threshold is
+used. Review the duration slope and variance, then verify the entire
+scanner plus native child under fixed concurrent workloads before
+claiming production resource improvements. No private audio or ONNX model
+downloads are needed for these synthetic measurements.
