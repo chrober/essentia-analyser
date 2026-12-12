@@ -146,6 +146,7 @@ fn cleanup_inner(conn: &Connection, root: &Path, discovered: &[String], dry_run:
             report.retained_unverified_tracks+=1;
             continue;
         }
+        progress.detail(format_args!("CLEANUP CANDIDATE {key}"));
         report.missing_tracks+=1;
         let feature_rows:i64=if tables.contains(&"feature_tracks") {
             conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file=?1",[key.as_str()],|r|r.get(0))?
@@ -252,6 +253,52 @@ mod tests {
         assert!(reconcile(&mut conn,wrong.path(),&["keep.mp3".into()],false,&mut p).is_err());
         assert!(reconcile(&mut conn,root.path(),&["new.mp3".into()],false,&mut p).is_err());
         assert_eq!(count(&conn,"feature_tracks"),3);
+    }
+
+    #[test]
+    fn actual_schema_readonly_preview_and_atomic_rollback() {
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        fs::create_dir(&music).unwrap();
+        fs::write(music.join("keep.mp3"),b"fixture").unwrap();
+        let db=temp.path().join("features.db");
+        let mut conn=crate::storage::open_scan_db(&db).unwrap();
+        conn.execute("INSERT INTO analysis_runs(run_id,analyser_version,settings_json,model_keys_json) VALUES(1,'fixture',?1,'{}')",
+            [serde_json::json!({"source_root":music}).to_string()]).unwrap();
+        conn.execute_batch("INSERT INTO feature_models VALUES('key','embedding','classifier','{}','profile','mean','[]',0);
+            INSERT INTO analysis_attempts(attempt_id,run_id,track_file,outcome) VALUES
+                (1,1,'keep.mp3','success'),(2,1,'gone-a.mp3','success'),(3,1,'gone-b.mp3','success');
+            INSERT INTO feature_tracks(track_file,model_id,capability,audio_sha256,model_key,scores_f32_le,patches_analyzed)
+                VALUES('keep.mp3','genre','genre','hash','key',zeroblob(4),1),
+                ('gone-a.mp3','genre','genre','hash','key',zeroblob(4),1),
+                ('gone-b.mp3','genre','genre','hash','key',zeroblob(4),1);
+            INSERT INTO feature_attempt_links VALUES('keep.mp3','genre',1),('gone-a.mp3','genre',2),('gone-b.mp3','genre',3);
+            INSERT INTO feature_track_state VALUES('gone-a.mp3','genre',1,1,'key');
+            INSERT INTO feature_decode_diagnostics(track_file,model_id,model_key,policy,status,warning_count,stderr_lines)
+                VALUES('gone-a.mp3','genre','key','accept','clean',0,0);
+            INSERT INTO feature_decode_messages VALUES('gone-a.mp3','genre','key','[]','[]',0,0);
+            CREATE TRIGGER reject_second_removal BEFORE DELETE ON feature_tracks
+                WHEN OLD.track_file='gone-b.mp3' BEGIN SELECT RAISE(ABORT,'test rollback'); END;").unwrap();
+        drop(conn);
+        let before=fs::read(&db).unwrap();
+        let mut ro=crate::storage::open_readonly_scan_db(&db).unwrap().unwrap();
+        let mut progress=ScanProgress::new(ProgressMode::Quiet,false);
+        let keys=vec!["keep.mp3".to_owned()];
+        assert_eq!(reconcile(&mut ro,&music,&keys,true,&mut progress).unwrap().missing_tracks,2);
+        drop(ro);
+        assert_eq!(before,fs::read(&db).unwrap());
+        conn=crate::storage::open_scan_db(&db).unwrap();
+        assert!(reconcile(&mut conn,&music,&keys,false,&mut progress).is_err());
+        assert_eq!(count(&conn,"feature_tracks"),3);
+        assert_eq!(count(&conn,"feature_attempt_links"),3);
+        assert_eq!(count(&conn,"feature_decode_messages"),1);
+        assert_eq!(count(&conn,"feature_track_state"),1);
+        conn.execute_batch("DROP TRIGGER reject_second_removal").unwrap();
+        assert_eq!(reconcile(&mut conn,&music,&keys,false,&mut progress).unwrap().removed_tracks,2);
+        assert_eq!(count(&conn,"feature_tracks"),1);
+        assert_eq!(count(&conn,"feature_decode_messages"),0);
+        assert_eq!(count(&conn,"analysis_attempts"),3);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]
