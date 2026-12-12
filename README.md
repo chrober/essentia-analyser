@@ -66,4 +66,6 @@ Read-only profile comparison: `profile-report --db features.db` with the intende
 
 Plan future recovery cohorts without decoding: `improvement-report --db features.db --include-tracks`. All v1 rules are planned, not installed. See [improvement planning](docs/improvement-selection.md).
 
+Cooperative stopping: add `--cancel-file <fresh-private-path>` and create that marker to request a safe stop. See [scan cancellation](docs/scan-cancellation.md).
+
 Experimental opt-in container recovery: add `--container-recovery` with the native backend and explicit `--decoder-warning-policy accept`. Use a separate test sidecar; exact profile identity changes only when enabled. See [container recovery v1](docs/container-recovery-v1.md) for admission, provenance and validation limits.

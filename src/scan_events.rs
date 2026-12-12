@@ -28,6 +28,7 @@ pub struct Counters {
     pub decoder_rejected: usize,
     pub workers: usize,
     pub limit_reached: bool,
+    pub cancelled: bool,
 }
 impl Counters {
     pub fn retained(self) -> usize { self.up_to_date + self.retained_failed + self.retained_unverified }
