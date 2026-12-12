@@ -1009,6 +1009,83 @@ mod tests {
     }
 
     #[test]
+    fn streaming_fixture_proves_ring_order_and_crosses_legacy_limit() {
+        let Some(exe)=std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return; };
+        assert!(Command::new(&exe).arg("--test-patch-ring").status().unwrap().success());
+        let mut worker=EssentiaWorker::with_timeout(PathBuf::from(&exe),Duration::from_secs(60))
+            .with_decoder_policy(Some(DecoderPolicy::Accept)).with_patch_streaming(true);
+        let mut count=0;
+        let result=worker.analyze_stream(Path::new("long.wav"),None,|p| {
+            assert_eq!(p.len(),VALUES_PER_PATCH);
+            assert!(p.iter().all(|v| *v==0.25));
+            count+=1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(result.count,2051);
+        assert_eq!(count,2051);
+        assert_eq!(result.decode_seconds,0.001);
+        assert_eq!(result.features_seconds,0.002);
+        let r=worker.analyze_stream(Path::new("long.wav"),Some(4),|_|Ok(())).unwrap();
+        assert_eq!(r.count,4);
+    }
+
+    #[test]
+    fn streaming_fixture_rejects_late_failure_and_releases_blocked_producer() {
+        let Some(exe)=std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return; };
+        let mut worker=EssentiaWorker::with_timeout(PathBuf::from(&exe),Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Accept)).with_patch_streaming(true);
+        for name in ["late-error.wav","missing-terminal.wav","bad-count.wav","trailing.wav","crash.wav"] {
+            let mut observed=0;
+            assert!(worker.analyze_stream(Path::new(name),None,|_|{observed+=1;Ok(())}).is_err(),"{name}");
+            assert!(observed>0,"{name}");
+        }
+        assert!(worker.analyze_stream(Path::new("long.wav"),None,|_|bail!("consumer failed")).is_err());
+        assert_eq!(worker.analyze_stream(Path::new("ok.wav"),None,|_|Ok(())).unwrap().count,3);
+        let mut short=EssentiaWorker::with_timeout(PathBuf::from(&exe),Duration::from_secs(1))
+            .with_decoder_policy(Some(DecoderPolicy::Accept)).with_patch_streaming(true);
+        assert!(short.analyze_stream(Path::new("hang.wav"),None,|_|Ok(())).is_err());
+        let mut strict=EssentiaWorker::with_timeout(PathBuf::from(&exe),Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Reject)).with_patch_streaming(true);
+        let err=strict.analyze_stream(Path::new("decode-warning.wav"),None,|_|Ok(())).err().unwrap();
+        assert!(err.downcast_ref::<DecoderRejected>().is_some());
+        let accepted=worker.analyze_stream(Path::new("decode-warning.wav"),None,|_|Ok(())).unwrap();
+        assert!(accepted.decoder_diagnostics.warning_count>0);
+    }
+
+    #[test]
+    fn stream_parser_rejects_invalid_coefficients_caps_and_terminal_counts() {
+        let mut stream=b"PAT2".to_vec();
+        stream.extend(vec![0u8;VALUES_PER_PATCH*4]);
+        let mut invalid=stream.clone();
+        invalid[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(read_stream_response(&mut Cursor::new(invalid),None,|_|Ok(())).is_err());
+        let mut extra=stream.clone();
+        extra.extend(&stream);
+        assert!(read_stream_response(&mut Cursor::new(extra),Some(1),|_|Ok(())).is_err());
+        assert!(read_stream_response(&mut Cursor::new(&stream[..stream.len()-1]),None,|_|Ok(())).is_err());
+        stream.extend(b"END2");
+        stream.extend(2u32.to_le_bytes());
+        stream.extend([0u8;16]);
+        assert!(read_stream_response(&mut Cursor::new(stream),None,|_|Ok(())).is_err());
+    }
+
+    #[test]
+    fn stream_profile_is_explicit_and_policy_specific() {
+        let base=BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"a".repeat(64),
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,patch_streaming:false };
+        assert!(base.clone().with_patch_streaming(true).is_err());
+        assert!(BackendChoice::Rust.with_patch_streaming(true).is_err());
+        for policy in ["accept","reject"] {
+            let legacy=base.clone().with_decoder_policy(Some(policy)).unwrap();
+            let stream=legacy.clone().with_patch_streaming(true).unwrap();
+            assert!(!legacy.patch_streaming());
+            assert!(stream.patch_streaming());
+            assert_ne!(legacy.preprocessing(),stream.preprocessing());
+            assert_eq!(guarded_policy(legacy.preprocessing()),guarded_policy(stream.preprocessing()));
+        }
+    }
+
+    #[test]
     fn backend_selection_is_explicit() {
         assert!(matches!(BackendChoice::from_cli("rust", None, 900), Ok(BackendChoice::Rust)));
         assert!(BackendChoice::from_cli("unknown", None, 900).is_err());
