@@ -2223,11 +2223,38 @@ mod tests {
         assert_eq!(v["improvement_reanalysis"]["unchanged_stat_selected"],1);
         assert_eq!(v["selection_skipped"],6);
         assert_eq!(v["analyzed"],0);assert_eq!(v["model_sessions_initialized"],false);
-        let v=serde_json::to_value(scan(options(buffered.with_container_recovery(true).unwrap()),&mut p).unwrap()).unwrap();
+        let v=serde_json::to_value(scan(options(buffered.clone().with_container_recovery(true).unwrap()),&mut p).unwrap()).unwrap();
         assert_eq!(v["pending"],1);assert_eq!(v["improvement_reanalysis"]["improvement_id"],"container-recovery-v1");
         assert_eq!(v["improvement_reanalysis"]["history_candidates"],1);
         assert_eq!(v["model_sessions_initialized"],false);
         assert_eq!(before,std::fs::read(&db).unwrap());
+        // Explicit mixed-profile write consent remains a separate requirement.
+        let mut writable=options(buffered.clone().with_patch_streaming(true).unwrap());
+        writable.dry_run=false;
+        assert!(scan(writable,&mut p).is_err());
+        assert_eq!(before,std::fs::read(&db).unwrap());
+        // Simulate a completed streaming retry of the sole eligible source.
+        let conn=storage::open_scan_db(&db).unwrap();
+        crate::scan_history::record(&conn,previous,"long.flac",
+            Some(crate::batch::file_stat(&music.join("long.flac")).unwrap()),"analysis_failed",None,
+            Some(&anyhow::anyhow!("{}",cap))).unwrap();
+        let attempts:i64=conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get(0)).unwrap();
+        drop(conn);
+        // Actual writable serial/parallel selection, no eligible attempts and
+        // deliberately invalid model/worker files: must not initialize ONNX.
+        let mut workers=vec![1];
+        if crate::parallel::available_worker_capacity()>=2{workers.push(2)}
+        for count in workers{
+            let mut opts=options(buffered.clone().with_pcm_streaming(true).unwrap());
+            opts.dry_run=false;opts.workers=count;opts.allow_profile_migration=true;
+            let v=serde_json::to_value(scan(opts,&mut p).unwrap()).unwrap();
+            assert_eq!(v["pending"],0);
+            assert_eq!(v["model_sessions_initialized"],false);
+            assert_eq!(v["improvement_reanalysis"]["changed_source_skipped"],1);
+            let conn=storage::open_scan_db(&db).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),attempts);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        }
     }
 
     #[test]

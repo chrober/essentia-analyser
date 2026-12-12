@@ -4,11 +4,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import closing
 import sqlite3
 
 from test_compare_profile_parity_evidence import fixture
-from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main, compile_runtime_policy
+from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main, compile_runtime_policy, hash_source, source_stamp
 
 
 class AdmissionReview(unittest.TestCase):
@@ -113,6 +114,21 @@ class AdmissionReview(unittest.TestCase):
         modified['binding']['evidence']['candidate']['identity']['keys']['genre'] = '0'*64
         with self.assertRaisesRegex(ValueError, 'binding differs'):
             self.check(modified)
+
+    def test_handle_based_stamp_checks_are_independent_and_fail_closed(self):
+        path = self.music / 'clean.mp3'
+        size = len(self.audio['clean.mp3'])
+        initial = source_stamp(path)
+        # No path-stat timestamp is consulted during byte verification.
+        with patch.object(Path, 'stat', side_effect=AssertionError('path stat not needed')):
+            digest, stamp = hash_source(path, size)
+        self.assertEqual(stamp, initial)
+        self.assertEqual(digest, hashlib.sha256(self.audio['clean.mp3']).hexdigest())
+        # A different identity or timestamp from a new path handle still fails.
+        changed = initial[:-1] + (initial[-1] + 1,)
+        with patch('review_profile_admission.source_stamp', side_effect=[initial, changed]):
+            with self.assertRaisesRegex(ValueError, 'Source changed after hash'):
+                hash_source(path, size)
 
     def test_mutated_source_even_same_size_refused(self):
         decision = self.approved()

@@ -66,7 +66,7 @@ Read-only profile comparison: `profile-report --db features.db` with the intende
 
 Semantic compatibility admission review: [explicit, directional profile review contract](docs/semantic-compatibility-admission.md). The private `scripts/review_profile_admission.py` tool recomputes exact paired evidence and independently hashes cohort audio before preparing or verifying a review. Explicit scanner runtime policy is supported only with a separately verified and pinned decision; no actual production approval or automatic profile bypass is enabled.
 
-Plan future recovery cohorts without decoding: `improvement-report --db features.db --include-tracks`. All v1 rules are planned, not installed. See [improvement planning](docs/improvement-selection.md).
+Plan recovery cohorts without decoding: `improvement-report --db features.db --include-tracks`. Explicit `--reanalyse improved` selects previously failed tracks for a chosen experimental container-recovery or native streaming mode. Packet recovery remains report-only. See [improvement-specific reanalysis](docs/improvement-selection.md).
 
 Cooperative stopping: add `--cancel-file <fresh-private-path>` and create that marker to request a safe stop. See [scan cancellation](docs/scan-cancellation.md).
 
