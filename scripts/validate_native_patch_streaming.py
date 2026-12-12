@@ -32,7 +32,8 @@ def exact(f, n):
     return b
 
 
-def protocol(worker, source, cap, stream, out, label, timeout):
+def protocol(worker, source, cap, stream, out, label, timeout, audio_stream=False, runner=subprocess.run):
+    require(not audio_stream or stream, 'Audio streaming requires EFW2')
     path = str(source).encode('utf-8')
     require(0 < len(path) <= 16384, 'Invalid source path')
     request = (b'REQ2' if stream else b'REQ1') + struct.pack('<II', len(path), cap) + path
@@ -41,7 +42,7 @@ def protocol(worker, source, cap, stream, out, label, timeout):
     try:
         # Keep test-only wire capture on disk, not a whole-song Python buffer.
         with raw.open('xb') as payload, log.open('xb') as err:
-            p = subprocess.run([str(worker)] + (['--stream-patches'] if stream else []),
+            p = runner([str(worker)] + (['--stream-audio'] if audio_stream else ['--stream-patches'] if stream else []),
                                input=request, stdout=payload, stderr=err, timeout=timeout)
         require(p.returncode == 0, label + ': worker failed')
         digest = hashlib.sha256()

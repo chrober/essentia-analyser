@@ -6,6 +6,9 @@
 #include <algorithm.h>
 #include <types.h>
 #include "patch_stream_ring.h"
+#include <streamingalgorithm.h>
+#include <network.h>
+#include <functional>
 
 #include <algorithm>
 #include <cstring>
@@ -206,6 +209,121 @@ void stream_analyze(const std::string& path, std::uint32_t limit) {
     write_u64(total_ns - decode_ns - write_ns);
     std::cout.flush();
 }
+// Experimental PCM streaming path. Native CLI only until actual DSP parity
+// and memory gates pass. Keep the last frame pending until the decoded
+// sample count is known; the legacy frontend limits frames to ceil(N/256).
+class StreamingFrameConsumer final : public essentia::streaming::Algorithm {
+    essentia::streaming::Sink<std::vector<essentia::Real>> input_;
+    std::vector<essentia::Real> pending_;
+    std::function<void(const std::vector<essentia::Real>&)> consume_;
+    std::uint64_t received_ = 0;
+public:
+    explicit StreamingFrameConsumer(
+        std::function<void(const std::vector<essentia::Real>&)> consume)
+        : consume_(std::move(consume)) {
+        setName("StreamingFrameConsumer");
+        declareInput(input_,1,"frame","bounded frame consumer");
+    }
+    void declareParameters() override {}
+    essentia::streaming::AlgorithmStatus process() override {
+        using namespace essentia::streaming;
+        if (!input_.acquire(1)) return NO_INPUT;
+        const auto& frame = input_.firstToken();
+        if (frame.size() != kFrame) throw std::runtime_error("invalid streaming frame size");
+        if (received_) consume_(pending_);
+        pending_ = frame;
+        ++received_;
+        input_.release(1);
+        return OK;
+    }
+    void finish(std::uint64_t samples) {
+        if (samples < kFrame) throw std::runtime_error("audio too short");
+        const auto expected = samples/kHop + (samples%kHop != 0);
+        if (received_ == expected) consume_(pending_);
+        else if (received_ != expected+1)
+            throw std::runtime_error("streaming FrameCutter count differs from legacy contract");
+        // Exactly one optional trailing frame has its center >= end of
+        // signal; do not include it in the legacy ceil(N/hop) sequence.
+    }
+};
+
+void stream_audio_analyze(const std::string& path, std::uint32_t limit) {
+    using essentia::Real;
+    using namespace essentia_patch_stream;
+    using namespace essentia::streaming;
+    const auto started = Clock::now();
+    auto& factory = AlgorithmFactory::instance();
+    // Original streaming MonoLoader is exactly the inner network used by
+    // standard MonoLoader, but without its collecting VectorOutput.
+    std::unique_ptr<Algorithm> loader(factory.create(
+        "MonoLoader","filename",path,"sampleRate",Real(16000),
+        "downmix","mix","resampleQuality",4));
+    std::unique_ptr<Algorithm> cutter(factory.create(
+        "FrameCutter","frameSize",int(kFrame),"hopSize",int(kHop),
+        "startFromZero",false,"validFrameThresholdRatio",Real(0),
+        "silentFrames","keep"));
+    std::unique_ptr<essentia::standard::Algorithm> tim(
+        essentia::standard::AlgorithmFactory::create("TensorflowInputMusiCNN"));
+    std::vector<Real> frame,row;
+    tim->input("frame").set(frame);
+    tim->output("bands").set(row);
+    Ring ring(limit);
+    std::array<char,frames*bands*4> wire{};
+    std::uint64_t write_ns=0, mel_ns=0;
+    StreamingFrameConsumer sink([&](const std::vector<Real>& next) {
+        auto at=Clock::now();
+        frame=next;
+        tim->compute();
+        ring.push(row,[&](const auto& data,std::size_t head) {
+            std::size_t pos=0;
+            for (std::size_t i=0;i<frames;++i) {
+                for (float v : data[(head+i)%frames]) {
+                    std::uint32_t bits=0;
+                    std::memcpy(&bits,&v,4);
+                    for (unsigned j=0;j<4;++j) wire[pos++]=char(bits>>(8*j));
+                }
+            }
+            const auto sent=Clock::now();
+            std::cout.write("PAT2",4);
+            std::cout.write(wire.data(),std::streamsize(wire.size()));
+            std::cout.flush();
+            if (!std::cout) throw std::runtime_error("parent pipe closed");
+            write_ns+=elapsed_ns(sent);
+        });
+        mel_ns+=elapsed_ns(at);
+    });
+    connect(loader->output("audio"),cutter->input("signal"));
+    connect(cutter->output("frame"),sink.input("frame"));
+    essentia::scheduler::Network network(loader.get(),false);
+    // Upstream source/FrameCutter counters are signed int. Keep a wide
+    // margin below overflow in both input-rate and output-rate domains.
+    const auto original_rate=loader->parameter("originalSampleRate").toReal();
+    if (!std::isfinite(original_rate) || original_rate<1 || original_rate>384000)
+        throw std::runtime_error("unsupported original sample rate for streaming prototype");
+    const auto sample_bound=std::min<std::uint64_t>(1000000000ULL,
+        std::uint64_t(1000000000.0*16000.0/original_rate));
+    network.runPrepare();
+    int samples=0;
+    bool more=true;
+    do {
+        more=network.runStep();
+        const int next=loader->output("audio").totalProduced();
+        if (next<samples || std::uint64_t(next)>sample_bound)
+            throw std::runtime_error("audio exceeds prototype native sample-counter safety bound");
+        samples=next;
+    } while (more);
+    sink.finish(std::uint64_t(samples));
+    if (!ring.count()) throw std::runtime_error("audio too short for EffNet patch");
+    const auto total=elapsed_ns(started);
+    // Scheduler, decode and resample time is the residual, not an isolated
+    // decoder measurement. Native feature callback and pipe timings overlap.
+    std::cout.write("END2",4);
+    write_u32(ring.count());
+    write_u64(total>=mel_ns?total-mel_ns:0);
+    write_u64(mel_ns>=write_ns?mel_ns-write_ns:0);
+    std::cout.flush();
+}
+
 void stream_error(std::string message) {
     if (message.size()>kMaxError) message.resize(kMaxError);
     std::cout.write("ERR2",4);
@@ -213,7 +331,7 @@ void stream_error(std::string message) {
     std::cout.write(message.data(),std::streamsize(message.size()));
     std::cout.flush();
 }
-void run(bool streaming) {
+void run(bool streaming, bool audio_streaming) {
     while (true) {
         char magic[4];
         std::cin.read(magic, 4);
@@ -232,7 +350,8 @@ void run(bool streaming) {
         if (path.find('\0') != std::string::npos)
             throw std::runtime_error("invalid NUL in audio path");
         try {
-            if (streaming) stream_analyze(path,patch_cap);
+            if (audio_streaming) stream_audio_analyze(path,patch_cap);
+            else if (streaming) stream_analyze(path,patch_cap);
             else success_reply(analyze(path, patch_cap));
         } catch (const std::exception& e) {
             if (streaming) stream_error(e.what());
@@ -254,13 +373,14 @@ int main(int argc,char** argv) {
             throw std::runtime_error("failed to set native Essentia IPC pipe binary mode");
         }
 #endif
-        const bool streaming = argc == 2 && std::string(argv[1]) == "--stream-patches";
+        const bool audio_streaming = argc == 2 && std::string(argv[1]) == "--stream-audio";
+        const bool streaming = audio_streaming || (argc == 2 && std::string(argv[1]) == "--stream-patches");
         if (argc != 1 && !streaming) throw std::runtime_error("unknown worker arguments");
         essentia::init();
         // Handshake only after original Essentia has initialized.
         std::cout.write(streaming ? "EFW2" : "EFW1", 4);
         std::cout.flush();
-        run(streaming);
+        run(streaming,audio_streaming);
         essentia::shutdown();
         return 0;
     } catch (const std::exception& e) {
