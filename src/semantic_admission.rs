@@ -106,7 +106,7 @@ impl Side {
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="kebab-case")]
-enum Scope{ObservedContentOnly,OrdinaryClean2048}
+enum Scope{ObservedContentOnly,#[serde(rename="ordinary-clean-2048")]OrdinaryClean2048}
 #[derive(Debug,Clone,PartialEq,Eq,PartialOrd,Ord,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
 struct Member{
@@ -144,7 +144,7 @@ impl Admission {
             ||!exact_heads(&p.scopes)||p.observed_content.is_empty()||p.observed_content.len()>512{
             bail!("Unsupported or incomplete directional runtime policy")
         }
-        if p.source.validate()?>p.target.validate()?{bail!("Unsupported reverse pipeline transition")}
+        if p.source.validate()? > p.target.validate()?{bail!("Unsupported reverse pipeline transition")}
         let a=&p.source.identity;let b=&p.target.identity;
         if a.label_order!=b.label_order||a.threads!=b.threads||a.decoder_policy!=b.decoder_policy
             ||a.os!=b.os||a.arch!=b.arch||p.source.sha256==p.target.sha256{

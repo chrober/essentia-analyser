@@ -682,6 +682,8 @@ pub struct ScanSummary {
     up_to_date: usize,
     retained_failed: usize,
     retained_unverified: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic_admission: Option<AdmissionSummary>,
     selection_skipped: usize,
     pending: usize,
     analyzed: usize,
@@ -704,6 +706,13 @@ pub struct ScanSummary {
     track_reconciliation: Option<crate::track_reconciliation::MoveReport>,
 }
 
+
+#[derive(Debug,Serialize)]
+struct AdmissionSummary {
+    policy_sha256:String,
+    admitted_tracks:usize,
+    withheld_tracks:usize,
+}
 
 impl ScanSummary {
     pub fn set_priority_diagnostics(&mut self, report: crate::parallel::PriorityDiagnostics) {
@@ -831,6 +840,8 @@ pub struct ScanOptions<'a> {
     pub excludes: &'a [String],
     pub remove_missing: bool,
     pub reconcile_moved: bool,
+    pub admission_policy: Option<&'a Path>,
+    pub admission_policy_sha256: Option<&'a str>,
     pub embedding_dir: Option<&'a Path>,
     pub db: &'a Path,
     pub models_dir: &'a Path,
@@ -1083,6 +1094,13 @@ pub fn compare_profiles(db:&Path, models_dir:&Path, registry:Option<&Path>, mode
         "stored_profiles":comparison,"automatic_migration":false}))
 }
 
+fn scan_recipe(options:&ScanOptions<'_>,profiles:&[Profile],
+    identities:&BTreeMap<String,crate::profile_identity::Identity>)->Result<crate::profile_identity::Recipe>{
+    crate::profile_identity::recipe(identities,
+        profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
+        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.pcm_streaming() { vec!["native-pcm-streaming-v1".into()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })
+}
+
 fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profile], progress: &ScanProgress) -> Result<i64> {
     let keys = profiles.iter().map(|p| (p.descriptor.id.clone(),p.model_key.clone())).collect();
     let timeout = match &options.backend {
@@ -1090,9 +1108,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         BackendChoice::Rust => None,
     };
     let identities=profile_identities(profiles,options.backend.preprocessing())?;
-    let recipe=crate::profile_identity::recipe(&identities,
-        profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
-        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.pcm_streaming() { vec!["native-pcm-streaming-v1".into()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })?;
+    let recipe=scan_recipe(options,profiles,&identities)?;
     let settings = serde_json::json!({
         "analysis_recipe": recipe,
         "profile_identities": identities,
@@ -1120,6 +1136,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
         "allow_profile_migration": options.allow_profile_migration,
+        "semantic_admission_policy_sha256": options.admission_policy_sha256,
         "embedding_export": options.embedding_dir.is_some(),
         "bliss_db": options.bliss_db,
         "tracks_file": options.tracks_file,
@@ -1311,6 +1328,62 @@ fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Inst
     ), force, false);
 }
 
+fn load_admission(options:&ScanOptions<'_>,profiles:&[Profile])->Result<Option<crate::semantic_admission::Admission>>{
+    match (options.admission_policy,options.admission_policy_sha256){
+        (None,None)=>Ok(None),
+        (Some(path),Some(pin))=>{
+            if options.source_root.is_none()||options.bliss_db.is_some()||options.library_root.is_some()
+                ||options.reanalyse.is_some()||options.allow_profile_migration||options.embedding_dir.is_some()
+                ||options.reconcile_moved||options.remove_missing{
+                bail!("Runtime admission requires an incremental source-root scan without reanalysis, embeddings or catalogue maintenance")
+            }
+            let admission=crate::semantic_admission::Admission::load(path,pin)?;
+            let identities=profile_identities(profiles,options.backend.preprocessing())?;
+            let recipe=scan_recipe(options,profiles,&identities)?;
+            let exe=crate::sha256_file(&std::env::current_exe()?)?;
+            admission.check_target(&recipe,&options.backend,&exe)?;
+            Ok(Some(admission))
+        }
+        _=>bail!("Both admission policy and trusted SHA-256 pin are required")
+    }
+}
+
+fn scan_profile_gate(conn:&Connection,profiles:&[Profile],options:&ScanOptions<'_>,
+    admission:Option<&crate::semantic_admission::Admission>)->Result<()>{
+    if let Some(policy)=admission {policy.check_db(conn)}
+    else{check_profile_gate(conn,profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)}
+}
+
+fn admission_summary(admission:Option<&crate::semantic_admission::Admission>)->Option<AdmissionSummary>{
+    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),admitted_tracks:0,withheld_tracks:0})
+}
+
+fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
+    admission:Option<&crate::semantic_admission::Admission>,track:&str,state:(i64,i64),
+    summary:&mut ScanSummary,progress:&mut ScanProgress)->Result<bool>{
+    let Some(policy)=admission else{return Ok(false)};
+    let conn=conn.context("Runtime admission requires an existing v4 database")?;
+    // Even in manifest mode, independently reject descendant links/reparse
+    // points before reading source bytes for admission.
+    let path=crate::library_discovery::checked_path(options.source_root.context("Missing source root")?,track)?;
+    use crate::semantic_admission::Decision;
+    match policy.evaluate(conn,track,&path,state)?{
+        Decision::NotApplicable=>Ok(false),
+        Decision::Admitted=>{
+            summary.semantic_admission.as_mut().expect("admission summary").admitted_tracks+=1;
+            summary.up_to_date+=1;
+            progress.detail(format_args!("ADMITTED COMPATIBLE {track}"));
+            Ok(true)
+        }
+        Decision::Withheld=>{
+            summary.semantic_admission.as_mut().expect("admission summary").withheld_tracks+=1;
+            summary.retained_unverified+=1;
+            progress.detail(format_args!("WITHHELD INCOMPATIBLE {track}"));
+            Ok(true)
+        }
+    }
+}
+
 fn reconcile_catalogue(
     conn:Option<&mut Connection>, options:&ScanOptions<'_>, profiles:&[Profile], tracks:&[String],
     run_id:Option<i64>, progress:&mut ScanProgress,
@@ -1347,10 +1420,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     progress.phase(format_args!("SCAN: verifying model profiles"));
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
+    let admission=load_admission(&options,&profiles)?;
     // Cheap database-only check before NAS manifest path validation.
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
-        check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)?;
-    }
+        scan_profile_gate(&conn,&profiles,&options,admission.as_ref())?;
+    } else if admission.is_some(){bail!("Runtime admission requires an existing v4 database")}
     progress.check_cancel()?;
     progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
@@ -1366,7 +1440,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         bail!("Parallel analysis requires --threads 1 to avoid ONNX oversubscription");
     }
     if options.workers > 1 && !options.dry_run {
-        return scan_parallel(options, profiles, tracks, started, progress);
+        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref());
     }
     let mut conn = if options.dry_run {
         storage::open_readonly_scan_db(options.db)?
@@ -1375,7 +1449,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     };
     let run_id = if options.dry_run { None } else {
         let db = conn.as_ref().expect("writable database");
-        check_profile_gate(db,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
+        scan_profile_gate(db,&profiles,&options,admission.as_ref())?;
         Some(start_history(db, &options, &profiles, progress)?)
     };
     let (track_reconciliation,missing_cleanup)=reconcile_catalogue(conn.as_mut(),&options,&profiles,&tracks,run_id,progress)?;
@@ -1389,6 +1463,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
+        semantic_admission:admission_summary(admission.as_ref()),
     };
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
@@ -1441,6 +1516,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                 continue;
             }
         }
+        if handle_admission(conn.as_ref(),&options,admission.as_ref(),&track,state,&mut summary,progress)?{continue}
         if options.reanalyse.is_none() {
             let decision = conn.as_ref().map(|db| incremental_decision(
                 db,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
@@ -1632,11 +1708,12 @@ fn scan_parallel(
     tracks: Vec<String>,
     started: Instant,
     progress: &mut ScanProgress,
+    admission:Option<&crate::semantic_admission::Admission>,
 ) -> Result<ScanSummary> {
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut conn = storage::open_scan_db(options.db)?;
-    check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
+    scan_profile_gate(&conn,&profiles,&options,admission)?;
     let run_id = start_history(&conn,&options,&profiles,progress)?;
     let (track_reconciliation,missing_cleanup)=reconcile_catalogue(Some(&mut conn),&options,&profiles,&tracks,Some(run_id),progress)?;
     // Scan capacity is fixed at startup, independent of the number of
@@ -1661,6 +1738,7 @@ fn scan_parallel(
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
+        semantic_admission:admission_summary(admission),
     };
 
     progress.event_phase("analysing");
@@ -1762,6 +1840,7 @@ fn scan_parallel(
                     continue;
                 }
             };
+            if handle_admission(Some(&conn),&options,admission,&track,state,&mut summary,progress)?{continue}
             if options.reanalyse.is_none() {
                 let decision = incremental_decision(
                     &conn,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
@@ -1852,7 +1931,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "Artist/one.flac\nArtist/missing.flac\n").unwrap();
         let mut options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,reconcile_moved:false,
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,reconcile_moved:false,admission_policy:None,admission_policy_sha256:None,
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre",
@@ -1895,7 +1974,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "linked.wav\n").unwrap();
         let options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,reconcile_moved:false,
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,reconcile_moved:false,admission_policy:None,admission_policy_sha256:None,
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre", source_root: Some(music.as_path()),
@@ -2139,7 +2218,7 @@ mod tests {
             missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
             limit_reached:false,cancelled:false,elapsed_seconds:0.0,
             model_sessions_initialized:true,experimental_results:true,
-            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,
+            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,
         };
         let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
         for track in ["one.flac","two.flac"]{
@@ -2300,7 +2379,7 @@ mod tests {
             c.model_key=p.model_key.clone();
         }
         let options=ScanOptions{
-            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,reconcile_moved:false,embedding_dir:None,db:&db,
+            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,reconcile_moved:false,admission_policy:None,admission_policy_sha256:None,embedding_dir:None,db:&db,
             models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
             source_root:None,library_root:None,only_track:None,reanalyse:None,
             allow_profile_migration:false,requested_priority:None,max_new:None,
