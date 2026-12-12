@@ -27,6 +27,12 @@ impl DecoderPolicy {
     pub fn name(self) -> &'static str {
         match self { Self::Reject => "reject", Self::Accept => "accept" }
     }
+    fn pcm_stream_preprocessing(self) -> &'static str {
+        match self {
+            Self::Reject => "experimental-essentia-cpp-dsp-v1-decoder-guard-reject-pcm-stream-v1-unvalidated",
+            Self::Accept => "experimental-essentia-cpp-dsp-v1-decoder-guard-accept-pcm-stream-v1-unvalidated",
+        }
+    }
     fn stream_preprocessing(self) -> &'static str {
         match self {
             Self::Reject => "experimental-essentia-cpp-dsp-v1-decoder-guard-reject-patch-stream-v1-unvalidated",
@@ -41,10 +47,15 @@ impl DecoderPolicy {
     }
 }
 
+pub fn is_pcm_stream_preprocessing(preprocessing: &str) -> bool {
+    [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
+        .any(|policy| policy.pcm_stream_preprocessing() == preprocessing)
+}
+
 pub fn guarded_policy(preprocessing: &str) -> Option<DecoderPolicy> {
     if preprocessing == RECOVERY_PREPROCESSING { return Some(DecoderPolicy::Accept); }
     [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
-        .find(|policy| policy.preprocessing() == preprocessing || policy.stream_preprocessing() == preprocessing)
+        .find(|policy| policy.preprocessing() == preprocessing || policy.stream_preprocessing() == preprocessing || policy.pcm_stream_preprocessing() == preprocessing)
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -189,6 +200,7 @@ pub enum BackendChoice {
         decoder_policy: Option<DecoderPolicy>,
         container_recovery: bool,
         patch_streaming: bool,
+        pcm_streaming: bool,
     },
 }
 
@@ -277,7 +289,7 @@ impl BackendChoice {
                 let deployment_sha256 = None;
                 Ok(Self::Essentia {
                     executable, worker_sha256, deployment_sha256, timeout_seconds,
-                    decoder_policy: None, container_recovery: false, patch_streaming: false,
+                    decoder_policy: None, container_recovery: false, patch_streaming: false, pcm_streaming: false,
                 })
             }
             ("rust", Some(_)) => bail!("--essentia-worker requires --audio-backend essentia"),
@@ -301,7 +313,7 @@ impl BackendChoice {
         Ok(self)
     }
     pub fn with_container_recovery(mut self, enabled: bool) -> Result<Self> {
-        if enabled && self.patch_streaming() { bail!("Container recovery and patch streaming are mutually exclusive"); }
+        if enabled && (self.patch_streaming() || self.pcm_streaming()) { bail!("Container recovery and patch streaming are mutually exclusive"); }
         if enabled {
             match &mut self {
                 Self::Essentia { decoder_policy: Some(DecoderPolicy::Accept), container_recovery, .. } => *container_recovery = true,
@@ -314,7 +326,7 @@ impl BackendChoice {
         matches!(self, Self::Essentia { container_recovery: true, .. })
     }
     pub fn with_patch_streaming(mut self, enabled: bool) -> Result<Self> {
-        if enabled && self.recovery_enabled() { bail!("Container recovery and patch streaming are mutually exclusive"); }
+        if enabled && (self.recovery_enabled() || self.pcm_streaming()) { bail!("Native improvement modes are mutually exclusive"); }
         if enabled {
             match &mut self {
                 Self::Essentia { decoder_policy: Some(_), patch_streaming, .. } => *patch_streaming = true,
@@ -326,10 +338,26 @@ impl BackendChoice {
     pub fn patch_streaming(&self) -> bool {
         matches!(self, Self::Essentia { patch_streaming: true, .. })
     }
+    pub fn with_pcm_streaming(mut self, enabled: bool) -> Result<Self> {
+        if enabled && (self.recovery_enabled() || self.patch_streaming()) {
+            bail!("Native improvement modes are mutually exclusive");
+        }
+        if enabled {
+            match &mut self {
+                Self::Essentia { decoder_policy: Some(_), pcm_streaming, .. } => *pcm_streaming = true,
+                _ => bail!("--native-pcm-streaming requires native Essentia with explicit decoder warning policy"),
+            }
+        }
+        Ok(self)
+    }
+    pub fn pcm_streaming(&self) -> bool {
+        matches!(self, Self::Essentia { pcm_streaming: true, .. })
+    }
     pub fn preprocessing(&self) -> &'static str {
         match self {
             Self::Rust => crate::audio_decode::RUST_PREPROCESSING,
             Self::Essentia { container_recovery: true, .. } => RECOVERY_PREPROCESSING,
+            Self::Essentia { decoder_policy: Some(policy), pcm_streaming: true, .. } => policy.pcm_stream_preprocessing(),
             Self::Essentia { decoder_policy: Some(policy), patch_streaming: true, .. } => policy.stream_preprocessing(),
             Self::Essentia { decoder_policy: Some(policy), .. } => policy.preprocessing(),
             Self::Essentia { .. } => CPP_PREPROCESSING,
@@ -388,6 +416,7 @@ pub struct EssentiaWorker {
     decoder_policy: Option<DecoderPolicy>,
     container_recovery: bool,
     patch_streaming: bool,
+    pcm_streaming: bool,
 }
 
 impl EssentiaWorker {
@@ -397,7 +426,7 @@ impl EssentiaWorker {
     }
 
     pub fn with_timeout(executable: PathBuf, timeout: Duration) -> Self {
-        Self { executable, child: None, timeout, decoder_policy: None, container_recovery: false, patch_streaming: false }
+        Self { executable, child: None, timeout, decoder_policy: None, container_recovery: false, patch_streaming: false, pcm_streaming: false }
     }
 
     pub fn with_decoder_policy(mut self, policy: Option<DecoderPolicy>) -> Self {
@@ -414,14 +443,19 @@ impl EssentiaWorker {
         self.patch_streaming = enabled;
         self
     }
-    pub fn patch_streaming(&self) -> bool { self.patch_streaming }
+    pub fn with_pcm_streaming(mut self, enabled: bool) -> Self {
+        self.pcm_streaming = enabled;
+        self
+    }
+    pub fn streams_patches(&self) -> bool { self.patch_streaming || self.pcm_streaming }
 
     /// One song, bounded queue, no publication until terminal/EOF/exit and
     /// decoder diagnostics all validate. Consumer errors kill/reap the child.
     pub fn analyze_stream(&mut self, path: &Path, max_patches: Option<usize>,
                           mut consume: impl FnMut(Vec<f32>) -> Result<()>) -> Result<StreamResult> {
         let policy = self.decoder_policy.context("Patch streaming requires guarded diagnostics")?;
-        if !self.patch_streaming { bail!("Patch streaming not enabled"); }
+        if !self.streams_patches() { bail!("Patch streaming not enabled"); }
+        if self.patch_streaming && self.pcm_streaming { bail!("Native improvement modes are mutually exclusive"); }
         if self.container_recovery { bail!("Container recovery and patch streaming are mutually exclusive"); }
         let path = path.to_str().context("Native path must be UTF-8")?;
         if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
@@ -432,7 +466,7 @@ impl EssentiaWorker {
         let path = path.as_bytes().to_vec();
         let started = Instant::now();
         let mut command = Command::new(&self.executable);
-        command.arg("--stream-patches").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.arg(if self.pcm_streaming { "--stream-audio" } else { "--stream-patches" }).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::parallel::configure_native_child_command(&mut command);
         let child = command.spawn().context("Failed to launch EFW2 worker")?;
         let mut io = ChildIo { child, input: None, output: None, hello_pending: false };
@@ -616,7 +650,7 @@ impl EssentiaWorker {
 
     pub fn analyze(&mut self, path: &Path, max_patches: Option<usize>) -> Result<NativePatches> {
         let source = path;
-        if self.patch_streaming { bail!("Streaming profile must use incremental consumer"); }
+        if self.streams_patches() { bail!("Streaming profile must use incremental consumer"); }
         let path = path.to_str().context("Essentia worker needs a UTF-8 source path")?;
         if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
             bail!("Native worker source path invalid or too long");
@@ -1123,7 +1157,7 @@ mod tests {
     #[test]
     fn recovery_profile_remains_distinct_and_never_implicit() {
         let base = BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"a".repeat(64),
-            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,container_recovery:false,patch_streaming:false };
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,container_recovery:false,patch_streaming:false,pcm_streaming:false };
         assert!(base.clone().with_container_recovery(true).is_err());
         assert!(base.clone().with_decoder_policy(Some("reject")).unwrap().with_container_recovery(true).is_err());
         assert!(BackendChoice::Rust.with_container_recovery(true).is_err());
@@ -1199,9 +1233,59 @@ mod tests {
     }
 
     #[test]
+    fn pcm_streaming_selects_native_mode_and_guarded_terminal() {
+        let Some(exe)=std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return; };
+        let worker=|policy| EssentiaWorker::with_timeout(PathBuf::from(&exe),Duration::from_secs(30))
+            .with_decoder_policy(Some(policy)).with_pcm_streaming(true);
+        let mut accept=worker(DecoderPolicy::Accept);
+        let mut count=0;
+        let result=accept.analyze_stream(Path::new("require-pcm-long.wav"),None,|p| {
+            assert_eq!(p.len(),VALUES_PER_PATCH);
+            count+=1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(count,2051);
+        assert_eq!(result.count,count);
+        assert_eq!(accept.analyze_stream(Path::new("require-pcm-long.wav"),Some(4),|_|Ok(())).unwrap().count,4);
+        let result=accept.analyze_stream(Path::new("require-pcm-decode-warning.wav"),None,|_|Ok(())).unwrap();
+        assert!(result.decoder_diagnostics.warning_count>0);
+        let err=worker(DecoderPolicy::Reject).analyze_stream(Path::new("require-pcm-decode-warning.wav"),None,|_|Ok(())).err().unwrap();
+        assert!(err.downcast_ref::<DecoderRejected>().is_some());
+        assert!(accept.analyze_stream(Path::new("require-pcm-late-error.wav"),None,|_|Ok(())).is_err());
+        assert!(accept.analyze(Path::new("require-pcm.wav"),None).is_err());
+        let mut buffered=EssentiaWorker::with_timeout(PathBuf::from(&exe),Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Accept)).with_patch_streaming(true);
+        assert!(buffered.analyze_stream(Path::new("require-pcm.wav"),None,|_|Ok(())).is_err());
+        assert!(accept.analyze_stream(Path::new("require-pcm.wav"),None,|_|Ok(())).is_ok());
+    }
+
+    #[test]
+    fn pcm_profile_is_distinct_and_combination_is_rejected() {
+        let base=BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"a".repeat(64),
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,
+            patch_streaming:false,container_recovery:false,pcm_streaming:false };
+        assert!(base.clone().with_pcm_streaming(true).is_err());
+        assert!(BackendChoice::Rust.with_pcm_streaming(true).is_err());
+        for policy in ["accept","reject"] {
+            let legacy=base.clone().with_decoder_policy(Some(policy)).unwrap();
+            let patch=legacy.clone().with_patch_streaming(true).unwrap();
+            let pcm=legacy.clone().with_pcm_streaming(true).unwrap();
+            assert!(pcm.pcm_streaming() && !pcm.patch_streaming());
+            assert_ne!(legacy.preprocessing(),pcm.preprocessing());
+            assert_ne!(patch.preprocessing(),pcm.preprocessing());
+            assert_eq!(guarded_policy(legacy.preprocessing()),guarded_policy(pcm.preprocessing()));
+            assert!(patch.with_pcm_streaming(true).is_err());
+            assert!(pcm.clone().with_patch_streaming(true).is_err());
+            assert!(pcm.clone().with_container_recovery(true).is_err());
+        }
+        let recovered=base.with_decoder_policy(Some("accept")).unwrap().with_container_recovery(true).unwrap();
+        assert!(recovered.with_pcm_streaming(true).is_err());
+    }
+
+    #[test]
     fn stream_profile_is_explicit_and_policy_specific() {
         let base=BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"a".repeat(64),
-            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,patch_streaming:false,container_recovery:false };
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,patch_streaming:false,container_recovery:false,pcm_streaming:false };
         assert!(base.clone().with_patch_streaming(true).is_err());
         assert!(BackendChoice::Rust.with_patch_streaming(true).is_err());
         for policy in ["accept","reject"] {

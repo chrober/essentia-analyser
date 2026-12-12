@@ -111,7 +111,8 @@ int main(int argc,char** argv) {
     if (bliss_fixture_dependency() != 0x1234) return 11;
 #endif
     if (argc==2 && std::string(argv[1])=="--test-patch-ring") return test_ring();
-    const bool streaming=argc==2 && std::string(argv[1])=="--stream-patches";
+    const bool pcm=argc==2 && std::string(argv[1])=="--stream-audio";
+    const bool streaming=pcm || (argc==2 && std::string(argv[1])=="--stream-patches");
     if (argc!=1 && !streaming) return 22;
     std::cout.write(streaming ? "EFW2" : "EFW1", 4);
     std::cout.flush();
@@ -125,6 +126,7 @@ int main(int argc,char** argv) {
             return 3;
         std::string path(len, '\0');
         if (!std::cin.read(path.data(), len)) return 4;
+        if (path.find("require-pcm")!=std::string::npos && !pcm) return 23;
         if (streaming) {
             streaming_reply(path,cap);
             if (path.find("crash")!=std::string::npos) return 9;

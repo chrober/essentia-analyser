@@ -71,3 +71,5 @@ Cooperative stopping: add `--cancel-file <fresh-private-path>` and create that m
 Experimental opt-in container recovery: add `--container-recovery` with the native backend and explicit `--decoder-warning-policy accept`. Use a separate test sidecar; exact profile identity changes only when enabled. See [container recovery v1](docs/container-recovery-v1.md) for admission, provenance and validation limits.
 
 Experimental opt-in native patch streaming: add `--native-patch-streaming` with an EFW2-capable native worker and an explicit decoder warning policy. Do not combine with `--container-recovery`. See [native patch streaming v1](docs/native-patch-streaming-v1.md) for validation and activation limits.
+
+Experimental native PCM streaming: `--native-pcm-streaming` selects the validated native streaming DSP prototype through the guarded EFW2 scanner path. Off by default; distinct profile, matching worker required, no mixed improvement modes. See [native PCM streaming](docs/native-audio-streaming-prototype.md) for private ONNX/SQLite validation and remaining activation gates.

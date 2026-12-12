@@ -293,10 +293,10 @@ impl FeatureEngine {
         }
         let frontend = match backend {
             BackendChoice::Rust => None,
-            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, container_recovery, patch_streaming, .. } =>
+            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, container_recovery, patch_streaming, pcm_streaming, .. } =>
                 Some(EssentiaWorker::with_timeout(
                     executable.clone(), std::time::Duration::from_secs(*timeout_seconds),
-                ).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery).with_patch_streaming(*patch_streaming)),
+                ).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery).with_patch_streaming(*patch_streaming).with_pcm_streaming(*pcm_streaming)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
@@ -356,7 +356,7 @@ impl FeatureEngine {
             Ok(())
         };
         let (decode_seconds,features_seconds,decoder_diagnostics)=match self.frontend.as_mut() {
-            Some(worker) if worker.patch_streaming() => {
+            Some(worker) if worker.streams_patches() => {
                 let native=worker.analyze_stream(path,max_patches,&mut infer)?;
                 (native.decode_seconds,native.features_seconds,Some(native.decoder_diagnostics))
             }
@@ -508,8 +508,8 @@ fn persist_with_history(
             (policy != crate::essentia_worker::DecoderPolicy::Reject || d.warning_count == 0) => (),
         _ => bail!("Missing, inconsistent or rejected decoder diagnostics in feature report"),
     }
-    if report.preprocessing_version == crate::essentia_worker::RECOVERY_PREPROCESSING && run_id.is_none() {
-        bail!("Recovery-profile persistence requires producing-attempt provenance");
+    if (report.preprocessing_version == crate::essentia_worker::RECOVERY_PREPROCESSING || crate::essentia_worker::is_pcm_stream_preprocessing(report.preprocessing_version)) && run_id.is_none() {
+        bail!("Recovery/PCM-streaming profile persistence requires producing-attempt provenance");
     }
     if report.decoder_diagnostics.as_ref().is_some_and(|d| d.recovery.is_some()) &&
         report.preprocessing_version != crate::essentia_worker::RECOVERY_PREPROCESSING {
@@ -1051,7 +1051,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
     let identities=profile_identities(profiles,options.backend.preprocessing())?;
     let recipe=crate::profile_identity::recipe(&identities,
         profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
-        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })?;
+        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.pcm_streaming() { vec!["native-pcm-streaming-v1".into()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })?;
     let settings = serde_json::json!({
         "analysis_recipe": recipe,
         "profile_identities": identities,
@@ -2054,7 +2054,7 @@ mod tests {
         let mut report = fake_report();
         report.preprocessing_version = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept), container_recovery: false, patch_streaming: false,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept), container_recovery: false, patch_streaming: false, pcm_streaming: false,
         }.preprocessing();
         for c in report.classifications.values_mut() {
             let labels: Vec<_> = c.scores.keys().cloned().collect();
@@ -2101,6 +2101,57 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),0);
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE track_file='song.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn pcm_streaming_persists_exact_recipe_and_requires_producing_attempt() {
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy};
+        let db=history_fixture_db();
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let mut report=fake_report();
+        let base=BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"d".repeat(64),
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,
+            container_recovery:false,patch_streaming:false,pcm_streaming:false }
+            .with_decoder_policy(Some("accept")).unwrap();
+        let backend=base.clone().with_pcm_streaming(true).unwrap();
+        let mut profiles=test_profiles(&report);
+        retarget_profiles(&mut profiles,&backend).unwrap();
+        report.preprocessing_version=backend.preprocessing();
+        report.patches_analyzed=2051;
+        report.decoder_diagnostics=Some(DecoderDiagnostics::new(DecoderPolicy::Accept));
+        for p in &profiles {
+            let c=report.classifications.get_mut(&p.descriptor.id).unwrap();
+            c.models_sha256=p.hashes.clone();
+            c.model_key=p.model_key.clone();
+        }
+        let options=ScanOptions{
+            bliss_db:None,tracks_file:None,embedding_dir:None,db:&db,
+            models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
+            source_root:None,library_root:None,only_track:None,reanalyse:None,
+            allow_profile_migration:false,requested_priority:None,max_new:None,
+            max_errors:1,threads:1,workers:1,dry_run:false,backend,
+        };
+        let progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        let run=start_history(&conn,&options,&profiles,&progress).unwrap();
+        let state=(100,42);
+        assert!(persist_into(&mut conn,"long.wav",&report,Some(state)).is_err());
+        persist_with_history(&mut conn,"long.wav",&report,Some(state),Some(run)).unwrap();
+        let (settings,keys):(String,String)=conn.query_row(
+            "SELECT settings_json,model_keys_json FROM analysis_runs WHERE run_id=?1",
+            [run],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let settings:serde_json::Value=serde_json::from_str(&settings).unwrap();
+        let keys:serde_json::Value=serde_json::from_str(&keys).unwrap();
+        assert_eq!(settings["analysis_recipe"]["enabled_improvements"],serde_json::json!(["native-pcm-streaming-v1"]));
+        assert_eq!(settings["analysis_recipe"]["exact_model_keys"],keys);
+        assert_eq!(settings["decoder_warning_policy"],"accept");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE patches_analyzed=2051",[],|r|r.get::<_,usize>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links",[],|r|r.get::<_,usize>(0)).unwrap(),2);
+        assert_eq!(incremental_decision(&conn,"long.wav",&profiles,state,None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
+        let mut old=test_profiles(&fake_report());
+        retarget_profiles(&mut old,&base.with_patch_streaming(true).unwrap()).unwrap();
+        assert!(check_profile_gate(&conn,&old,None,false,false).is_err());
         drop(conn);
         std::fs::remove_file(db).unwrap();
     }
@@ -2344,7 +2395,7 @@ mod tests {
         let mk_backend = |fingerprint: &str| BackendChoice::Essentia {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: fingerprint.repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None, container_recovery: false, patch_streaming: false,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None, container_recovery: false, patch_streaming: false, pcm_streaming: false,
         };
         let mut first = vec![original.clone()];
         let mut second = vec![original];
@@ -2358,7 +2409,7 @@ mod tests {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: "c".repeat(64),
             deployment_sha256: Some("d".repeat(64)),
-            timeout_seconds: 900, decoder_policy: None, container_recovery: false, patch_streaming: false,
+            timeout_seconds: 900, decoder_policy: None, container_recovery: false, patch_streaming: false, pcm_streaming: false,
         };
         retarget_profiles(&mut with_dependencies, &installed).unwrap();
         assert_eq!(
@@ -2382,7 +2433,7 @@ mod tests {
         let old_keys: Vec<_> = report.classifications.values().map(|r| r.model_key.clone()).collect();
         let backend = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject), container_recovery: false, patch_streaming: false,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject), container_recovery: false, patch_streaming: false, pcm_streaming: false,
         };
         report.preprocessing_version = backend.preprocessing();
         let profiles: Vec<_> = report.classifications.iter_mut().map(|(id, classifier)| {
