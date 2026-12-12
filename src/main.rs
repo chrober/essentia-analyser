@@ -202,9 +202,9 @@ enum Action {
         /// Experimental native PCM streaming; requires the matching --stream-audio worker.
         #[arg(long, conflicts_with_all = ["container_recovery", "native_patch_streaming"])]
         native_pcm_streaming: bool,
-        /// Optional Windows process priority, independent of fixed workers.
+        /// Optional Windows process priority, independent of fixed workers (low = Idle).
         /// Also applies to native Essentia children through CreateProcess flags.
-        #[arg(long, value_parser = ["normal", "below-normal", "above-normal"])]
+        #[arg(long, value_parser = ["low", "below-normal", "normal", "above-normal", "high"])]
         priority: Option<String>,
         /// Console progress only: detailed per-track logs, compact status, or errors only.
         /// Does not alter SQLite diagnostics, feature identity or stdout summary.
@@ -754,7 +754,7 @@ mod manifest_cli_tests {
     #[test]
     fn fixed_worker_cli_keeps_opt_in_auto_and_priority() {
         for workers in ["1", "2", "4", "auto"] {
-            for priority in ["normal", "below-normal", "above-normal"] {
+            for priority in ["low", "below-normal", "normal", "above-normal", "high"] {
                 let args = ["essentia-analyser", "scan-features",
                     "--bliss-db", "cohort.db", "--db", "features.db",
                     "--workers", workers, "--priority", priority];

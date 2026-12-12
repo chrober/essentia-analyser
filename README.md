@@ -73,3 +73,7 @@ Experimental opt-in container recovery: add `--container-recovery` with the nati
 Experimental opt-in native patch streaming: add `--native-patch-streaming` with an EFW2-capable native worker and an explicit decoder warning policy. Do not combine with `--container-recovery`. See [native patch streaming v1](docs/native-patch-streaming-v1.md) for validation and activation limits.
 
 Experimental native PCM streaming: `--native-pcm-streaming` selects the validated native streaming DSP prototype through the guarded EFW2 scanner path. Off by default; distinct profile, matching worker required, no mixed improvement modes. See [native PCM streaming](docs/native-audio-streaming-prototype.md) for private ONNX/SQLite validation and remaining activation gates.
+
+### Windows scan scheduling priority
+
+`scan-features --priority` accepts `low` (Windows Idle), `below-normal`, `normal`, `above-normal`, and `high` (Windows High). Explicit selection applies to the scanner and its native Essentia children, with actual Windows classes checked after launch. `low` is reported as requested `low` and effective class `idle`. The `scripts/start-guidance-library-scan.ps1` wrapper accepts the same values. High priority can make other applications less responsive under CPU contention; it does not change worker count or analysis results. Realtime priority is intentionally unsupported. Omitting the flag retains existing scheduling (auto uses below-normal; fixed workers leave the scanner priority unchanged). The option remains Windows-only; dry-run does not change scheduling.
