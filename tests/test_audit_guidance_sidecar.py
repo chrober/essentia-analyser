@@ -31,7 +31,39 @@ class GuidanceAudit(unittest.TestCase):
             self.assertEqual(r['heads']['genre']['missing_or_unmatched'], 1)
             self.assertEqual(r['heads']['genre']['fingerprints']['g']['tracks'], 1)
             self.assertFalse(r['audio_bytes_verified'])
+            self.assertFalse(r['analysis_history_available'])
+            self.assertEqual(r['heads']['genre']['matching_producing_attempt_tracks'], 0)
+            self.assertEqual(r['heads']['genre']['unknown_or_unmatched_provenance_tracks'], 1)
             self.assertEqual(before, (side.read_bytes(), bliss.read_bytes()))
+            with sqlite3.connect(side) as s:
+                s.executescript("""ALTER TABLE feature_track_state ADD COLUMN modified_ns INTEGER;
+                UPDATE feature_track_state SET modified_ns=42;
+                CREATE TABLE analysis_runs(run_id INTEGER PRIMARY KEY,model_keys_json TEXT);
+                CREATE TABLE analysis_attempts(attempt_id INTEGER PRIMARY KEY,run_id INTEGER,
+                    track_file TEXT,outcome TEXT,audio_sha256 TEXT,file_size INTEGER,modified_ns INTEGER);
+                CREATE TABLE feature_attempt_links(track_file TEXT,model_id TEXT,attempt_id INTEGER);
+                INSERT INTO analysis_runs VALUES(1,'{"genre":"g","moodtheme":"m"}'),
+                    (2,'{"genre":"g","moodtheme":"wrong"}');
+                INSERT INTO analysis_attempts VALUES(1,1,'a','success',printf('%064d',0),1,42),
+                    (2,2,'a','success',printf('%064d',0),1,42);
+                INSERT INTO feature_attempt_links VALUES('a','genre',1),('a','moodtheme',2);""")
+            s.close()
+            before = side.read_bytes(), bliss.read_bytes()
+            r = module.audit(side, bliss)
+            self.assertTrue(r['analysis_history_available'])
+            self.assertEqual(r['both_heads_structurally_matched'], 1)
+            self.assertEqual(r['heads']['genre']['matching_producing_attempt_tracks'], 1)
+            self.assertEqual(r['heads']['moodtheme']['matching_producing_attempt_tracks'], 0)
+            self.assertEqual(r['both_heads_matching_producing_attempt'], 0)
+            self.assertEqual(before, (side.read_bytes(), bliss.read_bytes()))
+            with sqlite3.connect(side) as s:
+                s.execute("UPDATE feature_attempt_links SET attempt_id=1 WHERE model_id='moodtheme'")
+            s.close()
+            self.assertEqual(module.audit(side, bliss)['both_heads_matching_producing_attempt'], 1)
+            with sqlite3.connect(side) as s:
+                s.execute("UPDATE analysis_attempts SET modified_ns=43 WHERE attempt_id=1")
+            s.close()
+            self.assertEqual(module.audit(side, bliss)['both_heads_matching_producing_attempt'], 0)
             Path(str(side)+'-wal').touch()
             with self.assertRaises(ValueError):
                 module.audit(side, bliss)
