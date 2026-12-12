@@ -12,6 +12,7 @@ use std::{
 use crate::{preprocess, sha256_file};
 
 const MAX_PATH_BYTES: usize = 16_384;
+const MAX_STREAM_PATCHES: usize = 1_000_000;
 const MAX_PATCHES: usize = 2_048; // about 96 MiB in Float32 payload
 const MAX_ERROR_BYTES: usize = 4_096;
 const VALUES_PER_PATCH: usize = preprocess::PATCH_FRAMES * preprocess::MEL_BANDS;
@@ -25,6 +26,12 @@ impl DecoderPolicy {
     pub fn name(self) -> &'static str {
         match self { Self::Reject => "reject", Self::Accept => "accept" }
     }
+    fn stream_preprocessing(self) -> &'static str {
+        match self {
+            Self::Reject => "experimental-essentia-cpp-dsp-v1-decoder-guard-reject-patch-stream-v1-unvalidated",
+            Self::Accept => "experimental-essentia-cpp-dsp-v1-decoder-guard-accept-patch-stream-v1-unvalidated",
+        }
+    }
     fn preprocessing(self) -> &'static str {
         match self {
             Self::Reject => "experimental-essentia-cpp-dsp-v1-decoder-guard-reject-v1-unvalidated",
@@ -35,7 +42,7 @@ impl DecoderPolicy {
 
 pub fn guarded_policy(preprocessing: &str) -> Option<DecoderPolicy> {
     [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
-        .find(|policy| policy.preprocessing() == preprocessing)
+        .find(|policy| policy.preprocessing() == preprocessing || policy.stream_preprocessing() == preprocessing)
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -173,6 +180,7 @@ pub enum BackendChoice {
         deployment_sha256: Option<String>,
         timeout_seconds: u64,
         decoder_policy: Option<DecoderPolicy>,
+        patch_streaming: bool,
     },
 }
 
@@ -261,7 +269,7 @@ impl BackendChoice {
                 let deployment_sha256 = None;
                 Ok(Self::Essentia {
                     executable, worker_sha256, deployment_sha256, timeout_seconds,
-                    decoder_policy: None,
+                    decoder_policy: None, patch_streaming: false,
                 })
             }
             ("rust", Some(_)) => bail!("--essentia-worker requires --audio-backend essentia"),
@@ -284,9 +292,22 @@ impl BackendChoice {
         }
         Ok(self)
     }
+    pub fn with_patch_streaming(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            match &mut self {
+                Self::Essentia { decoder_policy: Some(_), patch_streaming, .. } => *patch_streaming = true,
+                _ => bail!("--native-patch-streaming requires native Essentia with explicit decoder warning policy"),
+            }
+        }
+        Ok(self)
+    }
+    pub fn patch_streaming(&self) -> bool {
+        matches!(self, Self::Essentia { patch_streaming: true, .. })
+    }
     pub fn preprocessing(&self) -> &'static str {
         match self {
             Self::Rust => crate::audio_decode::RUST_PREPROCESSING,
+            Self::Essentia { decoder_policy: Some(policy), patch_streaming: true, .. } => policy.stream_preprocessing(),
             Self::Essentia { decoder_policy: Some(policy), .. } => policy.preprocessing(),
             Self::Essentia { .. } => CPP_PREPROCESSING,
         }
@@ -307,6 +328,13 @@ pub struct NativePatches {
     pub decode_seconds: f64,
     pub features_seconds: f64,
     pub decoder_diagnostics: Option<DecoderDiagnostics>,
+}
+
+pub struct StreamResult {
+    pub count: usize,
+    pub decode_seconds: f64,
+    pub features_seconds: f64,
+    pub decoder_diagnostics: DecoderDiagnostics,
 }
 
 struct ChildIo {
@@ -335,6 +363,7 @@ pub struct EssentiaWorker {
     child: Option<ChildIo>,
     timeout: Duration,
     decoder_policy: Option<DecoderPolicy>,
+    patch_streaming: bool,
 }
 
 impl EssentiaWorker {
@@ -344,12 +373,107 @@ impl EssentiaWorker {
     }
 
     pub fn with_timeout(executable: PathBuf, timeout: Duration) -> Self {
-        Self { executable, child: None, timeout, decoder_policy: None }
+        Self { executable, child: None, timeout, decoder_policy: None, patch_streaming: false }
     }
 
     pub fn with_decoder_policy(mut self, policy: Option<DecoderPolicy>) -> Self {
         self.decoder_policy = policy;
         self
+    }
+
+    pub fn with_patch_streaming(mut self, enabled: bool) -> Self {
+        self.patch_streaming = enabled;
+        self
+    }
+    pub fn patch_streaming(&self) -> bool { self.patch_streaming }
+
+    /// One song, bounded queue, no publication until terminal/EOF/exit and
+    /// decoder diagnostics all validate. Consumer errors kill/reap the child.
+    pub fn analyze_stream(&mut self, path: &Path, max_patches: Option<usize>,
+                          mut consume: impl FnMut(Vec<f32>) -> Result<()>) -> Result<StreamResult> {
+        let policy = self.decoder_policy.context("Patch streaming requires guarded diagnostics")?;
+        if !self.patch_streaming { bail!("Patch streaming not enabled"); }
+        let path = path.to_str().context("Native path must be UTF-8")?;
+        if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
+            bail!("Native worker source path invalid or too long");
+        }
+        let cap = max_patches.unwrap_or(0);
+        if cap > MAX_STREAM_PATCHES || max_patches == Some(0) { bail!("Invalid streaming patch cap"); }
+        let path = path.as_bytes().to_vec();
+        let started = Instant::now();
+        let mut command = Command::new(&self.executable);
+        command.arg("--stream-patches").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::parallel::configure_native_child_command(&mut command);
+        let child = command.spawn().context("Failed to launch EFW2 worker")?;
+        let mut io = ChildIo { child, input: None, output: None, hello_pending: false };
+        crate::resources::register_native_child(io.child.id());
+        crate::parallel::verify_native_child_priority(&io.child)?;
+        crate::resources::record_native_child_priority(&io.child);
+        let mut input = io.child.stdin.take().context("Native worker stdin missing")?;
+        let mut output = io.child.stdout.take().context("Native worker stdout missing")?;
+        let stderr = io.child.stderr.take().context("Native worker stderr missing")?;
+        let (diagnostic_tx, diagnostic_rx) = mpsc::sync_channel(1);
+        let diagnostic_thread = std::thread::spawn(move || {
+            let _ = diagnostic_tx.send(collect_decoder_diagnostics(stderr, policy));
+        });
+        enum Message { Patch(Vec<f32>), Terminal(Result<(usize,f64,f64)>) }
+        // Exactly two queued patches; backpressure instead of a whole-song Vec.
+        let (tx,rx) = mpsc::sync_channel(2);
+        let transport_thread = std::thread::spawn(move || {
+            let result = (|| {
+                let mut hello=[0;4];
+                output.read_exact(&mut hello).context("EFW2 handshake failed")?;
+                if &hello != b"EFW2" { bail!("Expected EFW2 worker, no automatic downgrade"); }
+                input.write_all(b"REQ2")?;
+                input.write_all(&(path.len() as u32).to_le_bytes())?;
+                input.write_all(&(cap as u32).to_le_bytes())?;
+                input.write_all(&path)?;
+                input.flush()?;
+                drop(input);
+                let result = read_stream_response(&mut output,max_patches,|patch| {
+                    tx.send(Message::Patch(patch)).map_err(|_| anyhow::anyhow!("Stream consumer closed"))
+                });
+                // A failed parse is never a successful terminal; kill/reap
+                // through caller rather than waiting on arbitrary trailing bytes.
+                let terminal = result?;
+                let mut extra=[0;1];
+                if output.read(&mut extra)? != 0 { bail!("Unexpected trailing EFW2 bytes"); }
+                Ok(terminal)
+            })();
+            let _ = tx.send(Message::Terminal(result));
+        });
+        let remaining = || self.timeout.saturating_sub(started.elapsed());
+        let result = (|| -> Result<StreamResult> {
+            let mut consumed=0;
+            let response = loop {
+                if remaining().is_zero() { bail!("EFW2 analysis deadline exceeded"); }
+                match rx.recv_timeout(remaining()).context("EFW2 response deadline or transport failure")? {
+                    Message::Patch(patch) => { consume(patch)?; consumed+=1; }
+                    Message::Terminal(result) => break result?,
+                }
+            };
+            let diagnostics = diagnostic_rx.recv_timeout(remaining())
+                .context("EFW2 diagnostic deadline or transport failure")??;
+            let status = loop {
+                if let Some(status) = io.child.try_wait()? { break status; }
+                if remaining().is_zero() { bail!("EFW2 exit deadline exceeded"); }
+                std::thread::sleep(remaining().min(Duration::from_millis(5)));
+            };
+            if remaining().is_zero() { bail!("EFW2 analysis deadline exceeded"); }
+            if policy == DecoderPolicy::Reject && diagnostics.warning_count != 0 {
+                return Err(anyhow::Error::new(DecoderRejected(diagnostics)));
+            }
+            if !status.success() { bail!("EFW2 worker exited unsuccessfully: {status}{}", diagnostics.console_messages()); }
+            let (count,decode_seconds,features_seconds)=response;
+            if consumed != count { bail!("EFW2 consumer count mismatch"); }
+            Ok(StreamResult { count,decode_seconds,features_seconds,decoder_diagnostics:diagnostics })
+        })();
+        // Receiver first: a producer blocked on a full queue must be released.
+        drop(rx);
+        drop(io);
+        let _ = transport_thread.join();
+        let _ = diagnostic_thread.join();
+        result
     }
 
     /// The historical EFW1 protocol has no stderr end-of-request barrier.
@@ -456,6 +580,7 @@ impl EssentiaWorker {
     }
 
     pub fn analyze(&mut self, path: &Path, max_patches: Option<usize>) -> Result<NativePatches> {
+        if self.patch_streaming { bail!("Streaming profile must use incremental consumer"); }
         let path = path.to_str().context("Essentia worker needs a UTF-8 source path")?;
         if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
             bail!("Native worker source path invalid or too long");
@@ -532,6 +657,49 @@ fn u64le(input: &mut impl Read) -> Result<u64> {
     let mut buf = [0u8; 8];
     input.read_exact(&mut buf).context("Truncated native worker timing")?;
     Ok(u64::from_le_bytes(buf))
+}
+
+/// Records have no variable patch sizes; terminal count must match observed
+/// patches. A finite safety ceiling is an error, never implicit truncation.
+fn read_stream_response(input:&mut impl Read, requested_cap:Option<usize>,
+                        mut consume:impl FnMut(Vec<f32>)->Result<()>) -> Result<(usize,f64,f64)> {
+    let mut count=0usize;
+    loop {
+        let mut tag=[0;4];
+        input.read_exact(&mut tag).context("Truncated EFW2 record")?;
+        match &tag {
+            b"PAT2" => {
+                if count >= MAX_STREAM_PATCHES || requested_cap.is_some_and(|c| count>=c) {
+                    bail!("EFW2 patch count exceeds bound");
+                }
+                let mut bytes=vec![0;VALUES_PER_PATCH*4];
+                input.read_exact(&mut bytes).context("Truncated EFW2 patch")?;
+                let mut patch=Vec::with_capacity(VALUES_PER_PATCH);
+                for chunk in bytes.as_chunks::<4>().0 {
+                    let v=f32::from_le_bytes(*chunk);
+                    if !v.is_finite() || v<0.0 { bail!("Invalid EFW2 Mel coefficient"); }
+                    patch.push(v);
+                }
+                consume(patch)?;
+                count+=1;
+            }
+            b"END2" => {
+                let terminal=u32le(input)? as usize;
+                let decode=u64le(input)? as f64/1e9;
+                let features=u64le(input)? as f64/1e9;
+                if count==0 || terminal!=count { bail!("Invalid EFW2 terminal count"); }
+                return Ok((count,decode,features));
+            }
+            b"ERR2" => {
+                let n=u32le(input)? as usize;
+                if n>MAX_ERROR_BYTES { bail!("EFW2 error length exceeds bound"); }
+                let mut msg=vec![0;n];
+                input.read_exact(&mut msg)?;
+                bail!("Essentia C++ frontend error: {}",String::from_utf8(msg)?);
+            }
+            _ => bail!("Invalid EFW2 record magic"),
+        }
+    }
 }
 
 fn read_response(input: &mut impl Read, requested_cap: Option<usize>) -> Result<NativePatches> {
