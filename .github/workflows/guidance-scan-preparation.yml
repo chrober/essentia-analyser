@@ -1,0 +1,29 @@
+name: Guidance library scan preparation checks
+on:
+  pull_request:
+    paths:
+      - 'scripts/start-guidance-library-scan.ps1'
+      - 'scripts/audit_guidance_sidecar.py'
+      - 'tests/test_audit_guidance_sidecar.py'
+      - '.github/workflows/guidance-scan-preparation.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse PowerShell launcher and test missing prerequisite guard
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path scripts/start-guidance-library-scan.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          $failed = $false
+          try {
+            & ./scripts/start-guidance-library-scan.ps1 -Analyser missing.exe -Worker missing.exe -ModelsDir missing -BlissDb missing.db -MusicRoot missing -OutputDirectory missing-output
+          } catch { $failed = $_.Exception.Message -like 'Required file missing:*' }
+          if (-not $failed -or (Test-Path missing-output)) { throw 'Preflight guard failed' }
+      - name: Audit synthetic partial coverage
+        run: python tests/test_audit_guidance_sidecar.py
