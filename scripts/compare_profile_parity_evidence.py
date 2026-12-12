@@ -116,6 +116,11 @@ def extract(path):
             require(type(warnings) is int and type(stderr) is int and 0<=warnings<=stderr,
                     'Invalid warning counters')
             require(diagnostics['policy']!='reject' or warnings==0, 'Rejected warnings in successful result')
+            for field, count in [('warning_messages',warnings),('other_stderr_messages',stderr-warnings)]:
+                messages=diagnostics.get(field)
+                require(isinstance(messages,list) and len(messages)==count
+                        and all(isinstance(v,str) for v in messages),
+                        'Incomplete diagnostic message capture')
             require(not diagnostics.get('recovery'), 'Recovered audio requires separate evidence, not parity')
             keys, settings = json.loads(row[26]), json.loads(row[27])
             require(set(keys)==set(HEADS) and keys.get(head)==key, 'Producing run keys mismatch')
