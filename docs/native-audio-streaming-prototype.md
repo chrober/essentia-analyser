@@ -1,6 +1,6 @@
 # Native PCM streaming prototype (stage 2)
 
-This branch is stacked on native patch streaming v1 (PR #17). It exposes
+This stage builds on native patch streaming v1 (merged PR #17). It exposes
 `essentia-worker --stream-audio` for direct, private EFW2 DSP experiments only.
 The Rust scanner does not select this mode. No new analysis identity is
 admitted, no production scan changes, and no existing results are relabelled.
@@ -47,7 +47,7 @@ source sample rate, a one-billion-token margin in both rate domains and
 the EFW2 safety ceiling. It checks the source count after each scheduler
 step; this is a guard, not a proof of every upstream internal counter or
 buffer bound. Reject unsupported source rates; do not silently truncate.
-Actual RAM and scheduler behavior must be measured. Native timing fields
+Synthetic native memory measurements are recorded below; real scanner process-tree behavior remains unmeasured. Native timing fields
 are overlapping stage estimates (scheduler residual and Mel callback time
 minus pipe writes), not directly comparable isolated decode timings.
 
@@ -70,10 +70,7 @@ minus pipe writes), not directly comparable isolated decode timings.
    real long-track parity; do not infer general compatibility from a
    handful of synthetic fixtures.
 
-The native prototype is not yet compiled against original Essentia in this
-branch and does not establish bounded memory for the upstream library.
-The private Windows stage-one build is independent and remains pinned to
-the PR #17 source. No public binary distribution is approved.
+Gates 1–3 passed in the private Windows validation on 2026-12-12, as documented below. Source inclusion of the native-only prototype is permitted; gate 4 remains required for scanner activation. The measurements do not prove bounded memory for every upstream input. No public binary distribution is approved.
 
 
 ## Controlled Windows native memory measurement
@@ -100,3 +97,50 @@ used. Review the duration slope and variance, then verify the entire
 scanner plus native child under fixed concurrent workloads before
 claiming production resource improvements. No private audio or ONNX model
 downloads are needed for these synthetic measurements.
+
+
+## Verified Windows results — 2026-12-12
+
+Private [validation run 48987315157](https://github.com/chrober/essentia-analyser-private-build/actions/runs/48987315157), job 150673670345, completed successfully. Source pin
+`642ea212362ef19525eb1483bf58425d3f2ea1e1`; native worker SHA-256
+`4d3195714020e92d92f34faa57d4401b3451831d743c5c4c5ed31127a456cca0`.
+The original upstream Essentia Waf cache was restored using the exact
+observed native dependency key. The closed DLL bundle, legacy native
+smoke test, stage-one DSP gate, full-tail PCM parity and memory benchmark
+all passed. The report artifact (private, seven-day retention) is
+`native-audio-streaming-validation-reports`, ID 16622248297,
+archive SHA-256 `dcd391ebc5d313fcc9c6db6240dd980731aebf7d190c6748b1131e4557256342`.
+The following durable summary is transcribed from the successful job log.
+
+All 12 stage-two synthetic parity cases passed: six frame/patch boundary
+cases, silence, stereo/resampling, explicit cap, FLAC, MP3 and the full
+2051-patch long tail. All 18 memory trials passed exact full-patch digest
+and count validation.
+
+### Median measurements (bytes, seconds)
+
+| Minutes | Patches | Mode | Peak working set | Peak commit | Wall seconds |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 5 | 301 | Buffered | 67395584 | 79581184 | 0.235 |
+| 5 | 301 | Streaming | 38363136 | 30568448 | 0.235 |
+| 20 | 1208 | Buffered | 168767488 | 231636992 | 0.719 |
+| 20 | 1208 | Streaming | 51597312 | 34934784 | 0.765 |
+| 40 | 2418 | Buffered | 304910336 | 436068352 | 1.125 |
+| 40 | 2418 | Streaming | 51974144 | 35991552 | 1.203 |
+
+At 40 minutes the observed working-set reduction is 82.95%, and peak
+commit reduction 91.75%. Between 5 and 40 minutes the observed working-set
+growth is approximately 6.47 MiB/min buffered versus 0.37 MiB/min streaming.
+The 20-to-40-minute streaming working-set medians differ by only 376832 bytes.
+The 40-minute median wall time increases by approximately 6.9%. These
+results support the native architecture, but are specific to one Windows
+runner, synthetic 16 kHz mono WAV, local disk output and observed kernel
+high-water counters. They are not a full scanner throughput claim,
+a general constant-memory guarantee, nor a feature compatibility admission.
+
+No ONNX models were executed. Real music, decoder-warning behavior in the
+new scanner-selected mode, the complete producing-attempt contract, full
+scanner process-tree memory and Raspberry Pi remain unvalidated.
+The scanner continues to select only the previously available modes.
+The PCM prototype remains native-only until the explicit activation gate
+is implemented and validated. No production binary release or deployment.
