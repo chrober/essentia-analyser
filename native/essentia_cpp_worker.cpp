@@ -5,6 +5,7 @@
 #include <algorithmfactory.h>
 #include <algorithm.h>
 #include <types.h>
+#include "patch_stream_ring.h"
 
 #include <algorithm>
 #include <cstring>
@@ -146,17 +147,83 @@ void success_reply(const Patches& p) {
     }
     std::cout.flush();
 }
-void run() {
+// EFW2 is opt-in. PCM remains whole-track MonoLoader output in stage 1.
+// Emit each complete patch in order; a late failure aborts all results.
+void stream_analyze(const std::string& path, std::uint32_t limit) {
+    using essentia::Real;
+    using essentia::standard::Algorithm;
+    using namespace essentia_patch_stream;
+    const auto started = Clock::now();
+    auto& factory = essentia::standard::AlgorithmFactory::instance();
+    std::unique_ptr<Algorithm> loader(factory.create(
+        "MonoLoader", "filename", path, "sampleRate", Real(16000),
+        "downmix", "mix", "resampleQuality", 4));
+    std::vector<Real> audio;
+    loader->output("audio").set(audio);
+    loader->compute();
+    const auto decode_ns = elapsed_ns(started);
+    if (audio.empty()) throw std::runtime_error("empty decoded audio");
+    if (audio.size() < kFrame) throw std::runtime_error("audio too short");
+    std::unique_ptr<Algorithm> cutter(factory.create(
+        "FrameCutter", "frameSize", int(kFrame), "hopSize", int(kHop),
+        "startFromZero", false, "validFrameThresholdRatio", Real(0)));
+    std::unique_ptr<Algorithm> tim(factory.create("TensorflowInputMusiCNN"));
+    std::vector<Real> frame, row;
+    cutter->input("signal").set(audio);
+    cutter->output("frame").set(frame);
+    tim->input("frame").set(frame);
+    tim->output("bands").set(row);
+    Ring ring(limit);
+    std::array<char,frames*bands*4> wire{};
+    std::uint64_t write_ns = 0;
+    const auto expected = audio.size()/kHop + (audio.size()%kHop != 0);
+    for (std::size_t n=0;n<expected;++n) {
+        cutter->compute();
+        if (frame.empty()) break;
+        tim->compute();
+        ring.push(row,[&](const auto& data,std::size_t head) {
+            std::size_t pos=0;
+            for (std::size_t i=0;i<frames;++i) {
+                for (float v : data[(head+i)%frames]) {
+                    std::uint32_t bits=0;
+                    std::memcpy(&bits,&v,4);
+                    for (unsigned j=0;j<4;++j) wire[pos++]=char(bits>>(8*j));
+                }
+            }
+            const auto sent=Clock::now();
+            std::cout.write("PAT2",4);
+            std::cout.write(wire.data(),std::streamsize(wire.size()));
+            std::cout.flush();
+            if (!std::cout) throw std::runtime_error("parent pipe closed");
+            write_ns += elapsed_ns(sent);
+        });
+    }
+    if (!ring.count()) throw std::runtime_error("audio too short for EffNet patch");
+    const auto total_ns = elapsed_ns(started);
+    std::cout.write("END2",4);
+    write_u32(ring.count());
+    write_u64(decode_ns);
+    write_u64(total_ns - decode_ns - write_ns);
+    std::cout.flush();
+}
+void stream_error(std::string message) {
+    if (message.size()>kMaxError) message.resize(kMaxError);
+    std::cout.write("ERR2",4);
+    write_u32(std::uint32_t(message.size()));
+    std::cout.write(message.data(),std::streamsize(message.size()));
+    std::cout.flush();
+}
+void run(bool streaming) {
     while (true) {
         char magic[4];
         std::cin.read(magic, 4);
         if (std::cin.gcount() == 0 && std::cin.eof()) break;
-        if (!std::cin || std::string(magic, 4) != "REQ1") {
+        if (!std::cin || std::string(magic, 4) != (streaming ? "REQ2" : "REQ1")) {
             throw std::runtime_error("invalid native request magic");
         }
         const auto path_size = read_u32();
         const auto patch_cap = read_u32();
-        if (!path_size || path_size > kMaxPath || patch_cap > kMaxPatches) {
+        if (!path_size || path_size > kMaxPath || patch_cap > (streaming ? essentia_patch_stream::max_patches : kMaxPatches)) {
             throw std::runtime_error("request outside fixed IPC bounds");
         }
         std::string path(path_size, '\0');
@@ -165,16 +232,18 @@ void run() {
         if (path.find('\0') != std::string::npos)
             throw std::runtime_error("invalid NUL in audio path");
         try {
-            success_reply(analyze(path, patch_cap));
+            if (streaming) stream_analyze(path,patch_cap);
+            else success_reply(analyze(path, patch_cap));
         } catch (const std::exception& e) {
-            error_reply(e.what());
+            if (streaming) stream_error(e.what());
+            else error_reply(e.what());
         }
         if (!std::cout) throw std::runtime_error("parent pipe closed");
     }
 }
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
     try {
 #ifdef _WIN32
         // Windows CRT text mode may convert LF bytes inside binary f32
@@ -185,11 +254,13 @@ int main() {
             throw std::runtime_error("failed to set native Essentia IPC pipe binary mode");
         }
 #endif
+        const bool streaming = argc == 2 && std::string(argv[1]) == "--stream-patches";
+        if (argc != 1 && !streaming) throw std::runtime_error("unknown worker arguments");
         essentia::init();
         // Handshake only after original Essentia has initialized.
-        std::cout.write("EFW1", 4);
+        std::cout.write(streaming ? "EFW2" : "EFW1", 4);
         std::cout.flush();
-        run();
+        run(streaming);
         essentia::shutdown();
         return 0;
     } catch (const std::exception& e) {

@@ -119,6 +119,9 @@ enum Action {
         /// Opt in to the narrow experimental ID3/RIFF MP3 recovery profile.
         #[arg(long)]
         container_recovery: bool,
+        /// Experimental bounded native EFW2 patch transfer; requires a matching worker.
+        #[arg(long, conflicts_with = "container_recovery")]
+        native_patch_streaming: bool,
         #[arg(long)]
         max_patches: Option<usize>,
         #[arg(long, default_value_t = 1)]
@@ -190,6 +193,9 @@ enum Action {
         /// Opt in to the narrow experimental ID3/RIFF MP3 recovery profile.
         #[arg(long)]
         container_recovery: bool,
+        /// Experimental bounded native EFW2 patch transfer; requires a matching worker.
+        #[arg(long, conflicts_with = "container_recovery")]
+        native_patch_streaming: bool,
         /// Optional Windows process priority, independent of fixed workers.
         /// Also applies to native Essentia children through CreateProcess flags.
         #[arg(long, value_parser = ["normal", "below-normal", "above-normal"])]
@@ -260,6 +266,9 @@ enum Action {
         /// Opt in to the narrow experimental ID3/RIFF MP3 recovery profile.
         #[arg(long)]
         container_recovery: bool,
+        /// Experimental bounded native EFW2 patch transfer; requires a matching worker.
+        #[arg(long, conflicts_with = "container_recovery")]
+        native_patch_streaming: bool,
     },
     /// Read-only diagnostic inventory from existing feature/attempt records.
     DiagnosticReport {
@@ -497,7 +506,7 @@ fn main() -> Result<()> {
         }
         Action::AnalyzeFeatures {
             source, models_dir, registry, models, audio_backend,
-            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, max_patches, threads, json, db, track_key,
+            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, max_patches, threads, json, db, track_key,
         } => {
             if container_recovery && db.is_some() {
                 bail!("Recovery persistence requires scan-features so the producing attempt and recipe are recorded; use standalone analysis without --db for a probe");
@@ -507,7 +516,7 @@ fn main() -> Result<()> {
             }
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
-            )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?;
+            )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?;
             let mut profiles = features::load_profiles(&models_dir, registry.as_deref(), &models)?;
             features::retarget_profiles(&mut profiles, &backend)?;
             let mut engine = features::FeatureEngine::with_backend(profiles, threads, &backend)?;
@@ -546,7 +555,7 @@ fn main() -> Result<()> {
         Action::ScanFeatures {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
-            audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery,
+            audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming,
             priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
         } => {
             let inline = lms_notify_port.is_none() && (audio_backend != "essentia" || decoder_warning_policy.is_some());
@@ -573,7 +582,7 @@ fn main() -> Result<()> {
             progress.phase(format_args!("SCAN: verifying audio backend"));
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
-            )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?;
+            )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?;
             let mut summary = features::scan(features::ScanOptions {
                 bliss_db: bliss_db.as_deref(), tracks_file: tracks_file.as_deref(),
                 embedding_dir: embedding_dir.as_deref(),
@@ -634,9 +643,9 @@ fn main() -> Result<()> {
         Action::ImprovementReport { db,models,include_tracks } => {
             println!("{}",serde_json::to_string_pretty(&improvement_plan::inspect(&db,&models,include_tracks)?)?);
         }
-        Action::ProfileReport { db,models_dir,registry,models,audio_backend,essentia_worker,decoder_warning_policy,container_recovery } => {
+        Action::ProfileReport { db,models_dir,registry,models,audio_backend,essentia_worker,decoder_warning_policy,container_recovery,native_patch_streaming } => {
             let backend=essentia_worker::BackendChoice::from_cli(&audio_backend,essentia_worker.as_deref(),900)?
-                .with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?;
+                .with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?;
             println!("{}",serde_json::to_string_pretty(&features::compare_profiles(&db,&models_dir,registry.as_deref(),&models,&backend)?)?);
         }
         Action::DiagnosticReport { db, include_tracks, json } => {
