@@ -495,6 +495,8 @@ fn persist_with_history(
         Some(crate::scan_history::SuccessEvidence {
             audio_sha256: &report.audio_sha256, patches_analyzed: report.patches_analyzed,
             diagnostics: report.decoder_diagnostics.as_ref(),
+            timings: &report.timings,
+            sample_rate: report.sample_rate,
         }), None,
     )).transpose()?;
     for (id, classifier) in &report.classifications {
@@ -650,6 +652,7 @@ pub struct ScanSummary {
     checked: usize,
     up_to_date: usize,
     retained_failed: usize,
+    retained_unverified: usize,
     selection_skipped: usize,
     pending: usize,
     analyzed: usize,
@@ -979,6 +982,17 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
     };
     let settings = serde_json::json!({
         "preprocessing_version": options.backend.preprocessing(),
+        "decoder_warning_policy": crate::essentia_worker::guarded_policy(options.backend.preprocessing()).map(|p| p.name()),
+        "model_profiles": profiles.iter().map(|p| serde_json::json!({
+            "model_id": p.descriptor.id,
+            "model_key": p.model_key,
+            "embedding_model": p.descriptor.embedding_model,
+            "classification_model": p.descriptor.classification_model,
+            "models_sha256": p.hashes,
+            "labels": p.labels,
+            "aggregation": p.descriptor.output_type.aggregation(),
+            "output_type": p.descriptor.output_type,
+        })).collect::<Vec<_>>(),
         "native_worker_sha256": options.backend.worker_hash(),
         "native_deployment_sha256": options.backend.deployment_hash(),
         "native_timeout_seconds": timeout,
@@ -989,6 +1003,11 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
         "embedding_export": options.embedding_dir.is_some(),
+        "bliss_db": options.bliss_db,
+        "tracks_file": options.tracks_file,
+        "source_root": options.source_root,
+        "library_root": options.library_root,
+        "only_track": options.only_track,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
     });
@@ -1038,21 +1057,31 @@ fn select_reanalysis(
     Ok(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncrementalDecision {
+    Analyze,
+    Current,
+    RetainUnverified,
+    RetainFailed,
+}
+
 /// No explicit reanalysis selection: reuse unchanged results even if newly
 /// added quality fields are missing. Missing provenance is not a clean observation.
-fn skip_incremental(
+fn incremental_decision(
     conn: &Connection, track: &str, profiles: &[Profile], state: (i64,i64),
     embedding_dir: Option<&Path>, preprocessing: &str,
-) -> Result<(bool,bool)> {
-    if embedding_dir.is_some() {
-        return Ok((is_scan_complete(conn,track,profiles,state,embedding_dir,preprocessing)?,false));
+) -> Result<IncrementalDecision> {
+    use IncrementalDecision::*;
+    if is_scan_complete(conn,track,profiles,state,embedding_dir,preprocessing)? {
+        return Ok(Current);
     }
-    if is_current(conn,track,profiles,state)? { return Ok((true,false)); }
+    // Embedding export is an explicit request for a separate artifact.
+    if embedding_dir.is_some() { return Ok(Analyze); }
     if conn.pragma_query_value(None, "user_version", |r| r.get::<_,i64>(0))? < 3 {
-        return Ok((false,false));
+        return Ok(Analyze);
     }
-    // A standalone/legacy feature with unknown source state is retained rather
-    // than silently treated as a changed file.
+    // A standalone/legacy feature with unknown source state or missing
+    // diagnostic capture is retained, but is NOT reported as verified current.
     let mut retained = true;
     for p in profiles {
         let exists: bool = conn.query_row(
@@ -1064,10 +1093,44 @@ fn skip_incremental(
         )?;
         retained &= exists;
     }
-    if retained { return Ok((true,false)); }
+    if retained { return Ok(RetainUnverified); }
     let ids: Vec<_> = profiles.iter().map(|p| p.descriptor.id.as_str()).collect();
-    let failed = crate::scan_history::latest_failure(conn,track,&ids)? == Some(Some(state));
-    Ok((failed,failed))
+    if let Some(previous_state) = crate::scan_history::latest_failure(conn,track,&ids)? {
+        return Ok(if previous_state == Some(state) { RetainFailed } else { Analyze });
+    }
+
+    // Existing strict-guard databases have no append-only history. A rejected
+    // observation covering every requested head at this stat is evidence of a
+    // prior failed attempt, not an instruction to retry on every scan.
+    let has_diagnostics = conn.query_row(
+        "SELECT COUNT(*)=1 FROM sqlite_master WHERE type='table' AND name='feature_decode_diagnostics'",
+        [], |r| r.get::<_,bool>(0),
+    )?;
+    if has_diagnostics {
+        let mut rejected = true;
+        for p in profiles {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM feature_decode_diagnostics d
+                 WHERE d.track_file=?1 AND d.model_id=?2 AND d.status='rejected'
+                 AND d.file_size=?3 AND d.modified_ns=?4
+                 AND NOT EXISTS(SELECT 1 FROM feature_tracks t WHERE t.track_file=d.track_file AND t.model_id=d.model_id))",
+                params![track,p.descriptor.id,state.0,state.1], |r| r.get(0),
+            )?;
+            rejected &= exists;
+        }
+        if rejected { return Ok(RetainFailed); }
+    }
+    Ok(Analyze)
+}
+
+fn count_retained(summary: &mut ScanSummary, decision: IncrementalDecision) -> bool {
+    match decision {
+        IncrementalDecision::Analyze => return false,
+        IncrementalDecision::Current => summary.up_to_date += 1,
+        IncrementalDecision::RetainUnverified => summary.retained_unverified += 1,
+        IncrementalDecision::RetainFailed => summary.retained_failed += 1,
+    }
+    true
 }
 
 fn record_scan_failure(
@@ -1137,7 +1200,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: if options.dry_run { 0 } else { 1 },
         bliss_tracks: tracks.len(),
-        checked: 0, up_to_date: 0, retained_failed: 0, selection_skipped: 0, pending: 0, analyzed: 0,
+        checked: 0, up_to_date: 0, retained_failed: 0, retained_unverified: 0, selection_skipped: 0, pending: 0, analyzed: 0,
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
@@ -1185,24 +1248,34 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
             }
         };
         if options.reanalyse.is_none() {
-            let (skip,failed) = conn.as_ref().map(|db| skip_incremental(
+            let decision = conn.as_ref().map(|db| incremental_decision(
                 db,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
-            )).transpose()?.unwrap_or((false,false));
-            if skip {
-                if failed { summary.retained_failed += 1; } else { summary.up_to_date += 1; }
-                continue;
-            }
+            )).transpose()?.unwrap_or(IncrementalDecision::Analyze);
+            if count_retained(&mut summary, decision) { continue; }
         }
         summary.pending += 1;
-        if options.dry_run { continue; }
+        if options.dry_run {
+            if let Some(mode) = options.reanalyse {
+                eprintln!("REANALYSIS CANDIDATE {track}: {mode}");
+            }
+            continue;
+        }
         if options.max_new.is_some_and(|max| summary.analyzed >= max) {
             summary.limit_reached = true;
             break;
         }
         if engine.is_none() {
-            let mut created = FeatureEngine::with_backend(
+            let mut created = match FeatureEngine::with_backend(
                 profiles.clone(), options.threads, &options.backend,
-            )?;
+            ) {
+                Ok(created) => created,
+                Err(error) => {
+                    crate::scan_history::record(conn.as_ref().unwrap(),run_id.unwrap(),&track,Some(state),"analysis_failed",None,Some(&error))?;
+                    summary.failures += 1;
+                    eprintln!("ANALYSIS FAILED {track}: {error:#}");
+                    continue;
+                }
+            };
             if options.embedding_dir.is_some() {
                 created.request_song_embedding();
             }
@@ -1353,7 +1426,7 @@ fn scan_parallel(
     let mut summary = ScanSummary {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: pool_size, bliss_tracks: tracks.len(),
-        checked: 0, up_to_date: 0, retained_failed: 0, selection_skipped: 0, pending: 0, analyzed: 0,
+        checked: 0, up_to_date: 0, retained_failed: 0, retained_unverified: 0, selection_skipped: 0, pending: 0, analyzed: 0,
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
@@ -1455,13 +1528,10 @@ fn scan_parallel(
                 }
             };
             if options.reanalyse.is_none() {
-                let (skip,failed) = skip_incremental(
+                let decision = incremental_decision(
                     &conn,&track,&profiles,state,options.embedding_dir,options.backend.preprocessing(),
                 )?;
-                if skip {
-                    if failed { summary.retained_failed += 1; } else { summary.up_to_date += 1; }
-                    continue;
-                }
+                if count_retained(&mut summary, decision) { continue; }
             }
             // Do not scan ahead of the active concurrency limit; always
             // receive and persist a result before scheduling another song.
@@ -1660,6 +1730,140 @@ mod tests {
                 ("genre".to_owned(), fake_result("genre", "genre", 87)),
             ]),
         }
+    }
+
+    fn test_profiles(report: &FeatureReport) -> Vec<Profile> {
+        report.classifications.iter().map(|(id, c)| {
+            let labels: Vec<_> = c.scores.keys().cloned().collect();
+            Profile {
+                descriptor: Descriptor {
+                    id: id.clone(), capability: c.capability.clone(),
+                    embedding_model: c.embedding_model.clone(),
+                    classification_model: c.classification_model.clone(),
+                    metadata: "fixture.json".into(), embedding_dimensions: 1280,
+                    expected_classes: labels.len(), output_type: c.output_type,
+                },
+                labels, encoder_path: PathBuf::new(), head_path: PathBuf::new(),
+                hashes: c.models_sha256.clone(), model_key: c.model_key.clone(),
+            }
+        }).collect()
+    }
+
+    fn history_fixture_db() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "essentia-analysis-history-{}-{}.db", std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ))
+    }
+
+    fn fixture_run(conn: &Connection, profiles: &[Profile]) -> i64 {
+        let keys: BTreeMap<_,_> = profiles.iter().map(|p|
+            (p.descriptor.id.clone(),p.model_key.clone())).collect();
+        conn.execute(
+            "INSERT INTO analysis_runs(analyser_version,settings_json,model_keys_json)
+             VALUES('fixture','{}',?1)",
+            [serde_json::to_string(&keys).unwrap()],
+        ).unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn history_migration_does_not_invent_provenance_or_require_reanalysis() {
+        let db = history_fixture_db();
+        let report = fake_report();
+        let profiles = test_profiles(&report);
+        let state = (1000, 7);
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
+        persist_into(&mut conn,"unknown.mp3",&report,None).unwrap();
+        // Simulate the existing v3 database before this branch.
+        conn.execute_batch("DROP TABLE feature_attempt_links;
+            DROP TABLE analysis_attempts; DROP TABLE analysis_runs;").unwrap();
+        drop(conn);
+        let ro = storage::open_readonly_scan_db(&db).unwrap().unwrap();
+        assert!(!crate::scan_history::has_history(&ro).unwrap());
+        assert_eq!(incremental_decision(&ro,"song.mp3",&profiles,state,None,PREPROCESSING).unwrap(),
+            IncrementalDecision::Current);
+        assert_eq!(incremental_decision(&ro,"unknown.mp3",&profiles,state,None,PREPROCESSING).unwrap(),
+            IncrementalDecision::RetainUnverified);
+        assert_eq!(incremental_decision(&ro,"song.mp3",&profiles,(1001,7),None,PREPROCESSING).unwrap(),
+            IncrementalDecision::Analyze);
+        assert!(!select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("failed")).unwrap());
+        assert!(!select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("warned")).unwrap());
+        assert!(select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("all")).unwrap());
+        let mut changed = test_profiles(&report);
+        changed[0].model_key = "new-fingerprint".into();
+        assert_eq!(profile_conflicts(&ro,&changed).unwrap(),2);
+        assert!(check_profile_gate(&ro,&changed,None).is_err());
+        assert!(check_profile_gate(&ro,&changed,Some("incompatible")).is_ok());
+        assert!(select_reanalysis(Some(&ro),"song.mp3",&changed,Some("incompatible")).unwrap());
+        assert!(!select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("incompatible")).unwrap());
+        assert!(!crate::scan_history::has_history(&ro).unwrap());
+        drop(ro);
+        let conn = storage::open_scan_db(&db).unwrap();
+        assert!(crate::scan_history::has_history(&conn).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn successful_warned_attempt_survives_failed_retry_and_history_is_atomic() {
+        use crate::essentia_worker::{DecoderDiagnostics, DecoderPolicy, DecoderRejected};
+        let db = history_fixture_db();
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        let state = (1234, 42);
+        let mut report = fake_report();
+        report.preprocessing_version = DecoderPolicy::Accept.preprocessing();
+        for c in report.classifications.values_mut() {
+            let labels: Vec<_> = c.scores.keys().cloned().collect();
+            c.model_key = storage::model_key_for(&c.embedding_model,&c.classification_model,
+                &c.models_sha256,report.preprocessing_version,c.aggregation,&labels,false).unwrap();
+        }
+        report.decoder_diagnostics = Some(DecoderDiagnostics {
+            warning_count: 1, stderr_lines: 1,
+            warning_messages: vec!["original warning".into()],
+            ..DecoderDiagnostics::new(DecoderPolicy::Accept)
+        });
+        let profiles = test_profiles(&report);
+        let run = fixture_run(&conn,&profiles);
+        persist_with_history(&mut conn,"song.mp3",&report,Some(state),Some(run)).unwrap();
+        let attempt: i64 = conn.query_row("SELECT attempt_id FROM feature_attempt_links WHERE model_id='genre'",[],|r|r.get(0)).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert!(select_reanalysis(Some(&conn),"song.mp3",&profiles,Some("warned")).unwrap());
+        assert_eq!(incremental_decision(&conn,"song.mp3",&profiles,state,None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
+        let failed = anyhow::Error::new(DecoderRejected(DecoderDiagnostics {
+            warning_count: 1, stderr_lines: 1, warning_messages: vec!["retry warning".into()],
+            ..DecoderDiagnostics::new(DecoderPolicy::Reject)
+        }));
+        assert!(record_scan_failure(&mut conn,run,"song.mp3",state,&profiles,&failed).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert!(select_reanalysis(Some(&conn),"song.mp3",&profiles,Some("failed")).unwrap());
+        assert!(select_reanalysis(Some(&conn),"song.mp3",&profiles,Some("warned")).unwrap());
+        assert_eq!(incremental_decision(&conn,"song.mp3",&profiles,state,None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
+        let error = anyhow::anyhow!("fixture decode failure");
+        record_scan_failure(&mut conn,run,"failed.mp3",state,&profiles,&error).unwrap();
+        assert_eq!(incremental_decision(&conn,"failed.mp3",&profiles,state,None,report.preprocessing_version).unwrap(),IncrementalDecision::RetainFailed);
+        assert_eq!(incremental_decision(&conn,"failed.mp3",&profiles,(1235,42),None,report.preprocessing_version).unwrap(),IncrementalDecision::Analyze);
+        assert!(select_reanalysis(Some(&conn),"failed.mp3",&profiles,Some("failed")).unwrap());
+        let mut invalid = fake_report();
+        invalid.classifications.get_mut("genre").unwrap().model_key = "wrong".into();
+        assert!(persist_with_history(&mut conn,"invalid.mp3",&invalid,Some(state),Some(run)).is_err());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE track_file='invalid.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE track_file='invalid.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        report.decoder_diagnostics = Some(DecoderDiagnostics::new(DecoderPolicy::Accept));
+        persist_with_history(&mut conn,"song.mp3",&report,Some(state),Some(run)).unwrap();
+        assert!(!select_reanalysis(Some(&conn),"song.mp3",&profiles,Some("warned")).unwrap());
+        assert!(!select_reanalysis(Some(&conn),"song.mp3",&profiles,Some("failed")).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE track_file='song.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),0);
+        persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE track_file='song.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
     }
 
     #[test]

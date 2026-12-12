@@ -71,3 +71,12 @@ profile compatibility evidence, generation migration, retry/resume plans.
 Long-track and unusual-container work and exact native parity remain separate.
 Database additions are readable by existing v3 readers that ignore extra tables;
 older scanner writers reject unknown tables. Backup before using new writer.
+
+Additional observations: successful attempts include analysis sample rate and
+reported timings; run metadata includes actual model label order, model hashes,
+aggregation, source selection and configured decoder policy. Local paths are
+private. The summary distinguishes retained_failed from retained_unverified
+(unknown source state or missing historical diagnostic capture); neither means
+a verified current result. Existing strict rejection records at the same stat
+are retained rather than retried without opt-in. Explicit dry-run prints exact
+selected track keys and selection reason; no audio decoding or new attempt rows.

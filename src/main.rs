@@ -626,6 +626,22 @@ mod manifest_cli_tests {
     }
 
     #[test]
+    fn feature_reanalysis_requires_explicit_selection() {
+        let base = ["essentia-analyser","scan-features","--bliss-db","catalog.db","--db","features.db"];
+        let cli = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { reanalyse: None, .. }));
+        for mode in ["warned","failed","incompatible","all"] {
+            let mut args = base.to_vec();
+            args.extend(["--reanalyse",mode,"--dry-run"]);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.action, Action::ScanFeatures { reanalyse: Some(ref m), dry_run: true, .. } if m == mode));
+        }
+        let mut args = base.to_vec();
+        args.extend(["--reanalyse","automatic"]);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
     fn source_selection_is_exclusive_and_manifest_requires_root() {
         let valid = Cli::try_parse_from([
             "essentia-analyser", "scan-features", "--tracks-file", "cohort.txt",

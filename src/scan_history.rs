@@ -1,7 +1,6 @@
 //! Analysis history is additive; existing feature fingerprints are never relabelled.
 use anyhow::Result;
 use rusqlite::{params, Connection};
-use serde::Serialize;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS analysis_runs (
@@ -21,6 +20,8 @@ CREATE TABLE IF NOT EXISTS analysis_attempts (
     modified_ns INTEGER,
     audio_sha256 TEXT,
     patches_analyzed INTEGER,
+    sample_rate INTEGER,
+    timings_json TEXT,
     diagnostics_json TEXT,
     error_message TEXT,
     observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -58,11 +59,12 @@ pub fn start_run(
     Ok(conn.last_insert_rowid())
 }
 
-#[derive(Serialize)]
 pub struct SuccessEvidence<'a> {
     pub audio_sha256: &'a str,
     pub patches_analyzed: usize,
     pub diagnostics: Option<&'a crate::essentia_worker::DecoderDiagnostics>,
+    pub timings: &'a crate::Timing,
+    pub sample_rate: usize,
 }
 
 pub fn record(
@@ -76,12 +78,14 @@ pub fn record(
     };
     conn.execute(
         "INSERT INTO analysis_attempts(run_id,track_file,outcome,file_size,modified_ns,
-          audio_sha256,patches_analyzed,diagnostics_json,error_message)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+          audio_sha256,patches_analyzed,sample_rate,timings_json,diagnostics_json,error_message)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![run_id,track,outcome,state.map(|s|s.0),state.map(|s|s.1),
             success.as_ref().map(|e|e.audio_sha256),
-            success.as_ref().map(|e|e.patches_analyzed as i64),diagnostics,
-            error.map(|e|format!("{e:#}"))],
+            success.as_ref().map(|e|e.patches_analyzed as i64),
+            success.as_ref().map(|e|e.sample_rate as i64),
+            success.as_ref().map(|e|serde_json::to_string(e.timings)).transpose()?,
+            diagnostics,error.map(|e|format!("{e:#}"))],
     )?;
     Ok(conn.last_insert_rowid())
 }
