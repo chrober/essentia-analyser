@@ -188,7 +188,7 @@ def text_field(value):
     return isinstance(value, str) and 0 < len(value.strip()) <= 8192 and len(value) <= 8192
 
 
-def verify(review, expected_sha256, baseline, candidate, manifest, source_root):
+def verified_review(review, expected_sha256, baseline, candidate, manifest, source_root):
     decision = read_review(review, expected_sha256)
     require(isinstance(decision, dict) and set(decision) == {
         'schema', 'binding', 'decision', 'reviewer', 'rationale', 'limitations', 'scope_by_head'},
@@ -220,7 +220,7 @@ def verify(review, expected_sha256, baseline, candidate, manifest, source_root):
         admitted[head] = dict(source_model_key=source, target_model_key=target,
                               scope=scope['kind'], scope_rationale=scope['rationale'])
     require(admitted, 'At least one explicitly reviewed head required')
-    return dict(schema='essentia-profile-admission-verification-v1',
+    result = dict(schema='essentia-profile-admission-verification-v1',
                 status='REVIEWED_DECISION_VERIFIED', review_sha256=expected_sha256,
                 evidence_sha256=facts['evidence_sha256'],
                 direction=facts['direction'], heads=admitted,
@@ -231,6 +231,38 @@ def verify(review, expected_sha256, baseline, candidate, manifest, source_root):
                 note='Verified review contract, not a scanner/consumer authorization. '
                      'Reviewer identity is an assertion; trust requires an independently '
                      'authorized review digest. Generalization remains a review judgment.')
+
+    return result, facts
+
+
+def verify(review, expected_sha256, baseline, candidate, manifest, source_root):
+    return verified_review(review, expected_sha256, baseline, candidate, manifest, source_root)[0]
+
+
+def compile_runtime_policy(review, expected_sha256, baseline, candidate, manifest, source_root):
+    """Compile only a verified review; caller must explicitly trust the output digest."""
+    result, facts = verified_review(review, expected_sha256, baseline, candidate, manifest, source_root)
+    require(set(result['heads']) == set(HEADS),
+            'Runtime v1 requires both genre and moodtheme to be explicitly reviewed')
+    evidence = facts['evidence']
+    return dict(schema='essentia-runtime-admission-policy-v1',
+                direction='baseline-to-candidate', review_sha256=expected_sha256,
+                evidence_sha256=facts['evidence_sha256'],
+                source=evidence['baseline'], target=evidence['candidate'],
+                scopes={head: result['heads'][head]['scope'] for head in HEADS},
+                observed_content=facts['observed_content'])
+
+
+def write_policy(path, policy, source_root):
+    root = source_root.resolve(strict=True)
+    parent = path.parent.resolve(strict=True)
+    require(parent != root and root not in parent.parents,
+            'Keep runtime policy outside source audio root')
+    raw = (json.dumps(policy, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    require(len(raw) <= MAX_REVIEW_BYTES, 'Runtime policy exceeds size bound')
+    with path.open('xb') as f:
+        f.write(raw)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def main(argv=None):
@@ -245,6 +277,7 @@ def main(argv=None):
                            help='New private UTF-8 review template; never overwritten')
         else:
             p.add_argument('--review', type=Path, required=True)
+            p.add_argument('--policy-output', type=Path, help='Compile a new private pinned runtime policy after verification')
             p.add_argument('--expected-review-sha256', required=True,
                            help='Independently authorized exact review file SHA-256')
     args = parser.parse_args(argv)
@@ -261,8 +294,15 @@ def main(argv=None):
                 f.write('\n')
             print('Pending private review template created.')
         else:
-            result = verify(args.review, args.expected_review_sha256, *inputs)
-            print(json.dumps(result, indent=2, ensure_ascii=False))
+            if args.policy_output:
+                policy = compile_runtime_policy(args.review, args.expected_review_sha256, *inputs)
+                pin = write_policy(args.policy_output, policy, args.source_root)
+                print(json.dumps(dict(status='RUNTIME_POLICY_COMPILED', policy_sha256=pin,
+                                      review_sha256=args.expected_review_sha256,
+                                      admission_granted=False, runtime_activation=False), indent=2))
+            else:
+                result = verify(args.review, args.expected_review_sha256, *inputs)
+                print(json.dumps(result, indent=2, ensure_ascii=False))
     except (ValueError, OSError, TypeError, KeyError, sqlite3.Error) as error:
         print('REVIEW REFUSED: ' + str(error), file=sys.stderr)
         return 1
