@@ -10,7 +10,7 @@ param(
     [string]$Workers = 'auto',
     [ValidateSet('accept','reject')][string]$DecoderWarningPolicy = 'accept',
     [ValidateSet('detailed','status','quiet')][string]$Progress = 'detailed',
-    [ValidateSet('normal','below-normal','above-normal')][string]$Priority = 'below-normal',
+    [ValidateSet('low','below-normal','normal','above-normal','high')][string]$Priority = 'below-normal',
     [switch]$ProgressEvents,
     [ValidateRange(1,100000)][int]$MaxErrors = 5,
     [ValidateRange(0,1000000)][int]$MaxNew = 0,

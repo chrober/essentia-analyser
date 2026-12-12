@@ -48,12 +48,14 @@ pub struct PriorityDiagnostics {
 
 fn priority_policy(requested: Option<&str>, is_auto: bool) -> Result<&'static str> {
     match requested {
+        Some("low") => Ok("idle"),
+        Some("high") => Ok("high"),
         Some("normal") => Ok("normal"),
         Some("below-normal") => Ok("below-normal"),
         Some("above-normal") => Ok("above-normal"),
         None if is_auto => Ok("below-normal"),
         None => Ok("unchanged"),
-        Some(_) => bail!("Invalid --priority; choose below-normal, normal or above-normal"),
+        Some(_) => bail!("Invalid --priority; choose low, below-normal, normal, above-normal or high"),
     }
 }
 
@@ -68,12 +70,7 @@ pub fn configure_scan_priority(
 
     #[cfg(windows)]
     if !dry_run && policy != "unchanged" {
-        let target = match policy {
-            "normal" => NORMAL_PRIORITY_CLASS,
-            "below-normal" => BELOW_NORMAL_PRIORITY_CLASS,
-            "above-normal" => ABOVE_NORMAL_PRIORITY_CLASS,
-            _ => unreachable!("validated priority class"),
-        };
+        let target = windows_priority_class(policy);
         if let Err(err) = set_current_windows_priority(target) {
             if requested.is_some() {
                 return Err(err);
@@ -92,12 +89,7 @@ pub fn configure_scan_priority(
     #[cfg(windows)]
     NATIVE_CHILD_CREATION_CLASS.store(
         if !dry_run && requested.is_some() {
-            match policy {
-                "normal" => NORMAL_PRIORITY_CLASS,
-                "below-normal" => BELOW_NORMAL_PRIORITY_CLASS,
-                "above-normal" => ABOVE_NORMAL_PRIORITY_CLASS,
-                _ => unreachable!("validated priority class"),
-            }
+            windows_priority_class(policy)
         } else {
             0
         },
@@ -126,6 +118,10 @@ static NATIVE_CHILD_CREATION_CLASS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(windows)]
+const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+#[cfg(windows)]
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+#[cfg(windows)]
 const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 #[cfg(windows)]
 const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
@@ -141,13 +137,25 @@ extern "system" {
 }
 
 #[cfg(windows)]
+fn windows_priority_class(policy: &str) -> u32 {
+    match policy {
+        "idle" => IDLE_PRIORITY_CLASS,
+        "below-normal" => BELOW_NORMAL_PRIORITY_CLASS,
+        "normal" => NORMAL_PRIORITY_CLASS,
+        "above-normal" => ABOVE_NORMAL_PRIORITY_CLASS,
+        "high" => HIGH_PRIORITY_CLASS,
+        _ => unreachable!("validated priority class"),
+    }
+}
+
+#[cfg(windows)]
 fn priority_class_name(priority: u32) -> &'static str {
     match priority {
-        0x0000_0040 => "idle",
+        IDLE_PRIORITY_CLASS => "idle",
         0x0000_4000 => "below-normal",
         0x0000_0020 => "normal",
         0x0000_8000 => "above-normal",
-        0x0000_0080 => "high",
+        HIGH_PRIORITY_CLASS => "high",
         0x0000_0100 => "realtime",
         _ => "unknown",
     }
@@ -222,7 +230,8 @@ mod tests {
         assert_eq!(priority_policy(None, false).unwrap(), "unchanged");
         assert_eq!(priority_policy(None, true).unwrap(), "below-normal");
         for auto in [false, true] {
-            for name in ["normal", "below-normal", "above-normal"] {
+            assert_eq!(priority_policy(Some("low"), auto).unwrap(), "idle");
+            for name in ["normal", "below-normal", "above-normal", "high"] {
                 assert_eq!(priority_policy(Some(name), auto).unwrap(), name);
             }
         }
@@ -250,17 +259,20 @@ mod tests {
                 String::from_utf8_lossy(&result.stderr));
             return;
         }
-        for requested in ["below-normal", "normal", "above-normal"] {
+        for (requested, expected) in [("low", "idle"), ("below-normal", "below-normal"),
+            ("normal", "normal"), ("above-normal", "above-normal"), ("high", "high"), ("normal", "normal")] {
             let observed = configure_scan_priority(
                 Some(requested), false, false,
             ).unwrap();
-            assert_eq!(observed.effective_scanner.as_deref(), Some(requested));
+            assert_eq!(observed.requested, requested);
+            assert_eq!(observed.policy, expected);
+            assert_eq!(observed.effective_scanner.as_deref(), Some(expected));
             let mut command = std::process::Command::new("powershell.exe");
             command.args(["-NoProfile", "-NonInteractive",
                 "-Command", "Start-Sleep -Milliseconds 700"]);
             configure_native_child_command(&mut command);
             let mut child = command.spawn().unwrap();
-            assert_eq!(native_child_priority(&child), Some(requested));
+            assert_eq!(native_child_priority(&child), Some(expected));
             verify_native_child_priority(&child).unwrap();
             child.wait().unwrap();
         }
@@ -272,6 +284,11 @@ mod tests {
         assert_eq!(priority_class_name(NORMAL_PRIORITY_CLASS), "normal");
         assert_eq!(priority_class_name(BELOW_NORMAL_PRIORITY_CLASS), "below-normal");
         assert_eq!(priority_class_name(ABOVE_NORMAL_PRIORITY_CLASS), "above-normal");
+        assert_eq!(priority_class_name(IDLE_PRIORITY_CLASS), "idle");
+        assert_eq!(priority_class_name(HIGH_PRIORITY_CLASS), "high");
+        for policy in ["idle", "below-normal", "normal", "above-normal", "high"] {
+            assert_eq!(priority_class_name(windows_priority_class(policy)), policy);
+        }
         assert_eq!(priority_class_name(0), "unknown");
     }
 
