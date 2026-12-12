@@ -29,35 +29,60 @@ def audit(sidecar, bliss):
         eligible = set(keys)
         if len(eligible) != len(keys) or any(not isinstance(k, str) or not k for k in keys):
             raise ValueError('ambiguous or invalid Bliss eligible keys')
+        history_tables = {'analysis_runs', 'analysis_attempts', 'feature_attempt_links'}
+        present = {row[0] for row in s.execute("SELECT name FROM sqlite_master WHERE type='table'")} & history_tables
+        history_available = present == history_tables
         coverage = {}
         matched = {}
+        linked = {}
         for model, capability, dims in [('genre','genre',87),('moodtheme','mood_theme',56)]:
             valid_keys = set()
             fingerprints = {}
-            rows = s.execute('''SELECT t.track_file,t.model_key,m.validated_against_essentia
+            linked_keys = set()
+            columns = ',r.model_keys_json' if history_available else ',NULL'
+            joins = '''LEFT JOIN feature_attempt_links l ON l.track_file=t.track_file AND l.model_id=t.model_id
+                LEFT JOIN analysis_attempts a ON a.attempt_id=l.attempt_id AND a.track_file=t.track_file
+                    AND a.outcome='success' AND a.audio_sha256=t.audio_sha256
+                    AND a.file_size=st.file_size AND a.modified_ns=st.modified_ns
+                LEFT JOIN analysis_runs r ON r.run_id=a.run_id''' if history_available else ''
+            rows = s.execute('''SELECT t.track_file,t.model_key,m.validated_against_essentia''' + columns + '''
                 FROM feature_tracks t JOIN feature_models m ON m.model_key=t.model_key
                 JOIN feature_track_state st ON st.track_file=t.track_file AND st.model_id=t.model_id
+                ''' + joins + '''
                 WHERE t.model_id=? AND t.capability=? AND st.model_key=t.model_key
                 AND typeof(t.scores_f32_le)='blob' AND length(t.scores_f32_le)=?
                 AND st.file_size>0 AND length(t.audio_sha256)=64
                 AND m.validated_against_essentia IN (0,1)''', (model,capability,dims*4))
-            for key, fingerprint, validated in rows:
+            for key, fingerprint, validated, model_keys_json in rows:
                 if key not in eligible:
                     continue
                 valid_keys.add(key)
+                if model_keys_json is not None:
+                    try:
+                        model_keys = json.loads(model_keys_json)
+                    except (TypeError, ValueError):
+                        model_keys = None
+                    if isinstance(model_keys, dict) and model_keys.get(model) == fingerprint:
+                        linked_keys.add(key)
                 counter = fingerprints.setdefault(fingerprint, {'tracks':0,'validated_against_essentia':bool(validated)})
                 counter['tracks'] += 1
             matched[model] = valid_keys
+            linked[model] = linked_keys
             coverage[model] = {'structurally_matched_tracks':len(valid_keys),
                                'missing_or_unmatched':len(eligible-valid_keys),
-                               'fingerprints':fingerprints}
+                               'fingerprints':fingerprints,
+                               'matching_producing_attempt_tracks':len(linked_keys),
+                               'unknown_or_unmatched_provenance_tracks':len(valid_keys-linked_keys)}
     size = sidecar.stat().st_size
-    return {'schema':'essentia-guidance-sidecar-audit-v1',
+    return {'schema':'essentia-guidance-sidecar-audit-v2',
+            'analysis_history_available':history_available,
+            'analysis_history_tables_present':sorted(present),
             'eligible_bliss_tracks':len(eligible), 'heads':coverage,
             'both_heads_structurally_matched':len(matched['genre'] & matched['moodtheme']),
+            'both_heads_matching_producing_attempt':len(linked['genre'] & linked['moodtheme']),
             'sidecar_bytes':size,'within_current_provider_size_limit':0<size<=LIMIT,
             'audio_bytes_verified':False,'catalog_generation_verified':False,
-            'note':'Structural coverage only; not vector, current source-file, model-label, audio-byte or full scan validation.'}
+            'note':'Structural coverage and matching stored producing-attempt links only; not vector, current source-file, model-label, audio-byte or full scan validation. Unknown provenance is not a clean observation.'}
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
