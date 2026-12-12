@@ -117,7 +117,10 @@ class AdmissionReview(unittest.TestCase):
     def test_mutated_source_even_same_size_refused(self):
         decision = self.approved()
         (self.music / 'clean.mp3').write_bytes(b'x' * len(self.audio['clean.mp3']))
-        with self.assertRaisesRegex(ValueError, 'audio hash differs'):
+        # Windows can detect an unsettled write via the before/handle stat
+        # check instead of the subsequent digest comparison. Either is a
+        # fail-closed rejection of the changed source; never weaken the guard.
+        with self.assertRaisesRegex(ValueError, 'audio hash differs|Source changed (before|during|after) hash'):
             self.check(decision)
 
     def test_changed_cohort_database_and_reverse_direction_refused(self):
