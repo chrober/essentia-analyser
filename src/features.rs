@@ -2158,6 +2158,79 @@ mod tests {
     }
 
     #[test]
+    fn improved_preview_selects_only_unchanged_failed_sources_and_never_initializes_onnx(){
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        let models=temp.path().join("models");
+        std::fs::create_dir(&music).unwrap();
+        std::fs::create_dir(&models).unwrap();
+        for key in ["long.flac","container.flac","changed.flac","unknown.flac","new.flac","active.flac","retried.flac"]{
+            std::fs::write(music.join(key),b"fixture bytes").unwrap();
+        }
+        let registry=serde_json::json!({"schema_version":2,"models":[
+            {"id":"genre","capability":"genre","embedding_model":"encoder.onnx","classification_model":"genre.onnx","metadata":"genre.json","embedding_dimensions":1280,"expected_classes":87,"output_type":"sigmoid"},
+            {"id":"moodtheme","capability":"mood_theme","embedding_model":"encoder.onnx","classification_model":"mood.onnx","metadata":"mood.json","embedding_dimensions":1280,"expected_classes":56,"output_type":"sigmoid"}
+        ]});
+        let registry_path=temp.path().join("registry.json");
+        std::fs::write(&registry_path,registry.to_string()).unwrap();
+        for (file,dims) in [("genre",87),("mood",56)]{
+            std::fs::write(models.join(format!("{file}.onnx")),b"not an ONNX model").unwrap();
+            let labels=(0..dims).map(|i|format!("label{i:03}")).collect::<Vec<_>>();
+            std::fs::write(models.join(format!("{file}.json")),serde_json::json!({"classes":labels}).to_string()).unwrap();
+        }
+        std::fs::write(models.join("encoder.onnx"),b"not an ONNX model").unwrap();
+        let db=temp.path().join("features.db");
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let report=fake_report();let profiles=test_profiles(&report);
+        let run=fixture_run(&conn,&profiles);
+        let buffered=BackendChoice::Essentia{executable:PathBuf::from("not-a-worker"),
+            worker_sha256:"a".repeat(64),deployment_sha256:None,timeout_seconds:900,
+            decoder_policy:Some(crate::essentia_worker::DecoderPolicy::Accept),
+            container_recovery:false,patch_streaming:false,pcm_streaming:false};
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",params![
+            serde_json::json!({"source_root":music,"preprocessing_version":buffered.preprocessing(),"decoder_warning_policy":"accept"}).to_string(),run]).unwrap();
+        let cap="Native response failed: Essentia C++ frontend error: song exceeds native IPC patch cap; specify a smaller explicit max-patches";
+        let open="Native response failed: Essentia C++ frontend error: AudioLoader: Could not open file fixture";
+        for (key,error,changed) in [("long.flac",cap,false),("container.flac",open,false),
+            ("changed.flac",cap,true),("unknown.flac","Native response failed",false),
+            ("active.flac",cap,false),("retried.flac",cap,false)]{
+            let mut state=crate::batch::file_stat(&music.join(key)).unwrap();
+            if changed {state.0+=1;}
+            crate::scan_history::record(&conn,run,key,Some(state),"analysis_failed",None,Some(&anyhow::anyhow!("{}",error))).unwrap();
+        }
+        persist_into(&mut conn,"active.flac",&report,Some(crate::batch::file_stat(&music.join("active.flac")).unwrap())).unwrap();
+        let previous=fixture_run(&conn,&profiles);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",params![
+            serde_json::json!({"source_root":music,"analysis_recipe":{"enabled_improvements":["native-patch-streaming-v1"]}}).to_string(),previous]).unwrap();
+        crate::scan_history::record(&conn,previous,"retried.flac",Some(crate::batch::file_stat(&music.join("retried.flac")).unwrap()),"analysis_failed",None,Some(&anyhow::anyhow!("{}",cap))).unwrap();
+        drop(conn);
+        let before=std::fs::read(&db).unwrap();
+        let options=|backend:BackendChoice|ScanOptions{
+            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,reconcile_moved:false,
+            admission_policy:None,admission_policy_sha256:None,embedding_dir:None,db:&db,models_dir:&models,
+            registry:Some(&registry_path),models:"genre,moodtheme",source_root:Some(&music),library_root:None,
+            only_track:None,reanalyse:Some("improved"),allow_profile_migration:false,requested_priority:None,
+            max_new:None,max_errors:5,threads:1,workers:2,dry_run:true,backend,
+        };
+        let mut p=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        assert!(scan(options(buffered.clone()),&mut p).is_err());
+        let streaming=buffered.clone().with_pcm_streaming(true).unwrap();
+        let v=serde_json::to_value(scan(options(streaming),&mut p).unwrap()).unwrap();
+        assert_eq!(v["pending"],1);
+        assert_eq!(v["improvement_reanalysis"]["improvement_id"],"native-streaming-v1");
+        assert_eq!(v["improvement_reanalysis"]["history_candidates"],2);
+        assert_eq!(v["improvement_reanalysis"]["changed_source_skipped"],1);
+        assert_eq!(v["improvement_reanalysis"]["unchanged_stat_selected"],1);
+        assert_eq!(v["selection_skipped"],6);
+        assert_eq!(v["analyzed"],0);assert_eq!(v["model_sessions_initialized"],false);
+        let v=serde_json::to_value(scan(options(buffered.with_container_recovery(true).unwrap()),&mut p).unwrap()).unwrap();
+        assert_eq!(v["pending"],1);assert_eq!(v["improvement_reanalysis"]["improvement_id"],"container-recovery-v1");
+        assert_eq!(v["improvement_reanalysis"]["history_candidates"],1);
+        assert_eq!(v["model_sessions_initialized"],false);
+        assert_eq!(before,std::fs::read(&db).unwrap());
+    }
+
+    #[test]
     fn exact_move_preview_and_repeat_preserve_vectors_and_original_attempt() {
         let temp=tempfile::tempdir().unwrap();
         let music=temp.path().join("music");
