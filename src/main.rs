@@ -5,6 +5,7 @@ mod source_guard;
 mod engine;
 mod batch;
 mod library_discovery;
+mod library_maintenance;
 mod missing_cleanup;
 mod track_reconciliation;
 mod features;

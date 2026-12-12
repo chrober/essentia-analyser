@@ -74,7 +74,7 @@ pub fn inspect(
     let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("Cannot open feature sidecar read-only: {}", database.display()))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 3 { bail!("Feature lookup requires schema v3; found v{version}"); }
+    if !crate::storage::readable_feature_schema(version) { bail!("Feature lookup requires schema v3 or v4; found v{version}"); }
     inspect_connection(&conn, track_files, &models, include_experimental)
 }
 

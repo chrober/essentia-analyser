@@ -272,6 +272,61 @@ mod tests {
         assert!(migrate_db(&db,false).is_err());
         assert!(migrate_db(&temp.path().join("absent.db"),false).is_err());
     }
+    fn snapshot(conn:&Connection)->BTreeMap<String,Vec<Vec<rusqlite::types::Value>>> {
+        let mut result=BTreeMap::new();
+        for table in FEATURE_TABLES {
+            let mut stmt=conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+            let columns=stmt.column_count();
+            let rows=stmt.query_map([],|r|(0..columns).map(|i|r.get(i)).collect::<rusqlite::Result<Vec<_>>>()).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            result.insert(table.to_string(),rows);
+        }
+        result
+    }
+
+    #[test]
+    fn v3_migration_preserves_every_feature_record_and_is_idempotent() {
+        let temp=tempfile::tempdir().unwrap();
+        let db=temp.path().join("feature-v3.db");
+        let conn=open_scan_db(&db).unwrap();
+        conn.execute_batch("INSERT INTO feature_models VALUES('key','embedding','classifier','{}','profile','mean','[]',0);
+            INSERT INTO analysis_runs(run_id,analyser_version,settings_json,model_keys_json) VALUES(1,'fixture','{}','{\"genre\":\"key\"}');
+            INSERT INTO analysis_attempts(attempt_id,run_id,track_file,outcome,audio_sha256,file_size,modified_ns,patches_analyzed,sample_rate)
+                VALUES(1,1,'original.mp3','success','hash',100,1,7,16000),(2,1,'older.mp3','source_unavailable',NULL,NULL,NULL,NULL,NULL);
+            INSERT INTO feature_tracks(track_file,model_id,capability,audio_sha256,model_key,scores_f32_le,patches_analyzed)
+                VALUES('moved.mp3','genre','genre','hash','key',X'0000803E',7);
+            INSERT INTO feature_track_state VALUES('moved.mp3','genre',100,2,'key');
+            INSERT INTO feature_attempt_links VALUES('moved.mp3','genre',1);
+            INSERT INTO feature_decode_diagnostics(track_file,model_id,model_key,policy,status,warning_count,stderr_lines,audio_sha256,file_size,modified_ns)
+                VALUES('moved.mp3','genre','key','accept','accepted',1,1,'hash',100,2);
+            INSERT INTO feature_decode_messages VALUES('moved.mp3','genre','key','[\"warning\"]','[]',0,0);
+            INSERT INTO feature_identity_reconciliations(run_id,producing_attempt_id,model_id,model_key,audio_sha256,from_track,to_track,file_size,from_modified_ns,to_modified_ns)
+                VALUES(1,1,'genre','key','hash','original.mp3','moved.mp3',100,1,2);
+            INSERT INTO feature_retired_tracks(track_file,model_id,model_key,capability,audio_sha256,scores_f32_le,patches_analyzed,analyzed_at,retired_by_attempt_id,reason)
+                VALUES('older.mp3','genre','key','genre','other',X'0000003F',4,'2026-01-01',2,'source_stat_changed');
+            CREATE TABLE mood_models(model_key TEXT PRIMARY KEY);
+            CREATE TABLE mood_tracks(track_file TEXT PRIMARY KEY, model_key TEXT REFERENCES mood_models(model_key));
+            CREATE TABLE mood_track_state(track_file TEXT REFERENCES mood_tracks(track_file));
+            PRAGMA user_version=3;").unwrap();
+        let expected=snapshot(&conn);
+        drop(conn);
+        let before=std::fs::read(&db).unwrap();
+        let preview=migrate_db(&db,true).unwrap();
+        assert_eq!((preview.from_version,preview.target_version,preview.migrated),(3,4,false));
+        assert_eq!(preview.empty_legacy_tables_removed.len(),3);
+        assert!(open_scan_db(&db).is_err());
+        assert_eq!(before,std::fs::read(&db).unwrap());
+        assert!(migrate_db(&db,false).unwrap().migrated);
+        let conn=open_scan_db(&db).unwrap();
+        assert_eq!(snapshot(&conn),expected);
+        assert_eq!(schema_version(&conn).unwrap(),4);
+        integrity(&conn).unwrap();
+        drop(conn);
+        let before=std::fs::read(&db).unwrap();
+        assert!(!migrate_db(&db,false).unwrap().migrated);
+        assert_eq!(before,std::fs::read(&db).unwrap());
+    }
+
     #[test]
     fn nonempty_legacy_is_never_discarded() {
         let temp=tempfile::tempdir().unwrap();

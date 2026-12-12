@@ -1315,26 +1315,12 @@ fn reconcile_catalogue(
     conn:Option<&mut Connection>, options:&ScanOptions<'_>, profiles:&[Profile], tracks:&[String],
     run_id:Option<i64>, progress:&mut ScanProgress,
 ) -> Result<(Option<crate::track_reconciliation::MoveReport>,Option<crate::missing_cleanup::CleanupReport>)> {
-    let Some(db)=conn else {
-        return Ok((options.reconcile_moved.then(crate::track_reconciliation::MoveReport::default),
-            options.remove_missing.then(crate::missing_cleanup::CleanupReport::default)));
-    };
-    let moved=if options.reconcile_moved {
-        let root=options.source_root.context("Reconciliation requires --source-root")?;
-        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
-        Some(crate::track_reconciliation::reconcile(db,root,tracks,&requested,run_id,progress,
-            |conn,track,state|is_scan_complete(conn,track,profiles,state,None,options.backend.preprocessing()))?)
-    } else {None};
-    let cleanup=if options.remove_missing {
-        let root=options.source_root.context("Missing cleanup requires --source-root")?;
-        Some(if let Some(report)=&moved {
-            crate::missing_cleanup::reconcile_protected(db,root,tracks,options.dry_run,
-                &report.protected,report.planned.keys().next().map(String::as_str),progress)?
-        } else {
-            crate::missing_cleanup::reconcile(db,root,tracks,options.dry_run,progress)?
-        })
-    } else {None};
-    Ok((moved,cleanup))
+    let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+    crate::library_maintenance::prepare(conn,crate::library_maintenance::Options {
+        source_root:options.source_root,reconcile_moved:options.reconcile_moved,
+        remove_missing:options.remove_missing,dry_run:options.dry_run,
+    },tracks,&requested,run_id,progress,
+        |conn,track,state|is_scan_complete(conn,track,profiles,state,None,options.backend.preprocessing()))
 }
 
 pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
@@ -2099,7 +2085,7 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_identity_reconciliations WHERE previous_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        // Reopening with the new writer accepts the lazy additive table.
+        // Reopening with the v4 writer retains the reconciliation table.
         drop(conn);
         drop(storage::open_scan_db(&db).unwrap());
     }

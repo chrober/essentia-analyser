@@ -89,7 +89,7 @@ pub fn compare(
     conn:&rusqlite::Connection, requested:&BTreeMap<String,Identity>,
 ) -> Result<Vec<ProfileComparison>> {
     let version:i64=conn.pragma_query_value(None,"user_version",|r|r.get(0))?;
-    if version!=3 { bail!("Profile comparison requires schema v3"); }
+    if !crate::storage::readable_feature_schema(version) { bail!("Profile comparison requires schema v3 or v4"); }
     let mut stmt=conn.prepare(
         "SELECT t.model_id,t.model_key,COUNT(*),m.embedding_model,m.classification_model,
          m.models_sha256_json,m.preprocessing_version,m.aggregation,m.classes_json,
