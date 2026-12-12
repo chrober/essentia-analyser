@@ -293,10 +293,10 @@ impl FeatureEngine {
         }
         let frontend = match backend {
             BackendChoice::Rust => None,
-            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, .. } =>
+            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, container_recovery, .. } =>
                 Some(EssentiaWorker::with_timeout(
                     executable.clone(), std::time::Duration::from_secs(*timeout_seconds),
-                ).with_decoder_policy(*decoder_policy)),
+                ).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
@@ -489,6 +489,13 @@ fn persist_with_history(
             d.valid_capture() &&
             (policy != crate::essentia_worker::DecoderPolicy::Reject || d.warning_count == 0) => (),
         _ => bail!("Missing, inconsistent or rejected decoder diagnostics in feature report"),
+    }
+    if report.preprocessing_version == crate::essentia_worker::RECOVERY_PREPROCESSING && run_id.is_none() {
+        bail!("Recovery-profile persistence requires producing-attempt provenance");
+    }
+    if report.decoder_diagnostics.as_ref().is_some_and(|d| d.recovery.is_some()) &&
+        report.preprocessing_version != crate::essentia_worker::RECOVERY_PREPROCESSING {
+        bail!("Recovery evidence requires the exact recovery profile");
     }
     let tx = conn.transaction()?;
     let attempt = run_id.map(|run_id| crate::scan_history::record(
@@ -1024,7 +1031,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
     let identities=profile_identities(profiles,options.backend.preprocessing())?;
     let recipe=crate::profile_identity::recipe(&identities,
         profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
-        options.threads,vec![])?;
+        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else { vec![] })?;
     let settings = serde_json::json!({
         "analysis_recipe": recipe,
         "profile_identities": identities,
@@ -1396,7 +1403,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         });
         match outcome {
             Ok(diagnostics) => {
-                if let Some(d) = diagnostics.filter(|d| d.stderr_lines > 0) {
+                if let Some(d) = diagnostics.filter(|d| d.stderr_lines > 0 || d.recovery.is_some()) {
                     if d.warning_count > 0 {
                         summary.decoder_warned_accepted += 1;
                         if progress.detailed() {
@@ -1482,7 +1489,7 @@ fn save_completion(
         {
             Ok(()) => {
                 diagnostics.add(&report);
-                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0) {
+                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0 || d.recovery.is_some()) {
                     if d.warning_count > 0 {
                         summary.decoder_warned_accepted += 1;
                         if progress.detailed() {
@@ -1958,7 +1965,7 @@ mod tests {
         let mut report = fake_report();
         report.preprocessing_version = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept),
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept), container_recovery: false,
         }.preprocessing();
         for c in report.classifications.values_mut() {
             let labels: Vec<_> = c.scores.keys().cloned().collect();
@@ -2005,6 +2012,44 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),0);
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE track_file='song.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn recovered_features_keep_original_identity_and_durable_attempt_evidence() {
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy,RECOVERY_PREPROCESSING};
+        let db = history_fixture_db();
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        let mut report = fake_report();
+        report.preprocessing_version = RECOVERY_PREPROCESSING;
+        for c in report.classifications.values_mut() {
+            let labels:Vec<_> = c.scores.keys().cloned().collect();
+            c.model_key = storage::model_key_for(&c.embedding_model,&c.classification_model,
+                &c.models_sha256,report.preprocessing_version,c.aggregation,&labels,false).unwrap();
+        }
+        let mut diagnostic = DecoderDiagnostics::new(DecoderPolicy::Accept);
+        diagnostic.recovery = Some(crate::container_recovery::Evidence {
+            improvement_id:crate::container_recovery::ID,method:"id3_prefixed_riff_wave_mp3",
+            source_offset:12,extracted_bytes:128,extracted_sha256:"b".repeat(64),
+            original_decoder_error:"AudioLoader: Could not open file fixture".into(),
+        });
+        report.decoder_diagnostics = Some(diagnostic);
+        let state = (140,42);
+        assert!(persist_into(&mut conn,"source.mp3",&report,Some(state)).is_err());
+        let profiles = test_profiles(&report);
+        let run = fixture_run(&conn,&profiles);
+        persist_with_history(&mut conn,"source.mp3",&report,Some(state),Some(run)).unwrap();
+        let (hash,json):(String,String) = conn.query_row(
+            "SELECT audio_sha256,diagnostics_json FROM analysis_attempts WHERE track_file='source.mp3'",
+            [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(hash,report.audio_sha256);
+        let stored:serde_json::Value=serde_json::from_str(&json).unwrap();
+        assert_eq!(stored["recovery"]["extracted_sha256"],"b".repeat(64));
+        assert_eq!(stored["recovery"]["improvement_id"],crate::container_recovery::ID);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE audio_sha256=?1",
+            [&hash],|r|r.get::<_,usize>(0)).unwrap(),report.classifications.len());
+        assert_eq!(incremental_decision(&conn,"source.mp3",&profiles,state,None,RECOVERY_PREPROCESSING).unwrap(),IncrementalDecision::Current);
         drop(conn);
         std::fs::remove_file(db).unwrap();
     }
@@ -2210,7 +2255,7 @@ mod tests {
         let mk_backend = |fingerprint: &str| BackendChoice::Essentia {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: fingerprint.repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None, container_recovery: false,
         };
         let mut first = vec![original.clone()];
         let mut second = vec![original];
@@ -2224,7 +2269,7 @@ mod tests {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: "c".repeat(64),
             deployment_sha256: Some("d".repeat(64)),
-            timeout_seconds: 900, decoder_policy: None,
+            timeout_seconds: 900, decoder_policy: None, container_recovery: false,
         };
         retarget_profiles(&mut with_dependencies, &installed).unwrap();
         assert_eq!(
@@ -2248,7 +2293,7 @@ mod tests {
         let old_keys: Vec<_> = report.classifications.values().map(|r| r.model_key.clone()).collect();
         let backend = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject),
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject), container_recovery: false,
         };
         report.preprocessing_version = backend.preprocessing();
         let profiles: Vec<_> = report.classifications.iter_mut().map(|(id, classifier)| {
