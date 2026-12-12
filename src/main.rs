@@ -7,6 +7,7 @@ mod batch;
 mod features;
 mod scan_history;
 mod profile_identity;
+mod improvement_plan;
 mod scan_progress;
 mod scan_events;
 mod diagnostic_inventory;
@@ -218,6 +219,15 @@ enum Action {
         include_experimental: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Preview potential beneficiaries of planned improvements; no analysis is performed.
+    ImprovementReport {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long,default_value="genre,moodtheme")]
+        models: String,
+        #[arg(long)]
+        include_tracks: bool,
     },
     /// Compare requested analysis identities to existing exact feature profiles, read-only.
     ProfileReport {
@@ -593,6 +603,9 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Action::ImprovementReport { db,models,include_tracks } => {
+            println!("{}",serde_json::to_string_pretty(&improvement_plan::inspect(&db,&models,include_tracks)?)?);
         }
         Action::ProfileReport { db,models_dir,registry,models,audio_backend,essentia_worker,decoder_warning_policy } => {
             let backend=essentia_worker::BackendChoice::from_cli(&audio_backend,essentia_worker.as_deref(),900)?

@@ -115,7 +115,7 @@ fn observation_codes(
     codes
 }
 
-fn database_observation_codes(
+pub(crate) fn database_observation_codes(
     warnings: i64, stderr: i64, messages: Option<&str>, omitted: Option<i64>,
 ) -> Codes {
     let parsed = messages.and_then(|m| serde_json::from_str::<Vec<String>>(m).ok());
@@ -127,7 +127,7 @@ fn database_observation_codes(
     observation_codes(warnings, stderr, parsed.as_deref(), omitted)
 }
 
-fn failure_code(outcome: &str, error: Option<&str>) -> &'static str {
+pub(crate) fn failure_code(outcome: &str, error: Option<&str>) -> &'static str {
     match outcome {
         "source_unavailable" => return "source.unavailable",
         "mapping_failed" => return "source.mapping_failed",
