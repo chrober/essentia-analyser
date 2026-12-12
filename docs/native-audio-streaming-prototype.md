@@ -161,7 +161,7 @@ python scripts/validate_native_pcm_streaming.py `
 
 Use 2–32 known playable tracks, including one ordinary control and a track
 with independently determined full patch count above 2048. Use forward-slash
-portable relative keys. Optional --registry and --workers 1 or 2; default 1,
+portable relative keys. Optional --registry and --workers N (bounded by cohort and scanner CPU capacity); default 1,
 one inference thread, identical settings and same worker/analyser binary in
 both scans. The harness independently hashes sources before and after each
 scan; it creates two fresh sidecars, first buffered EFW2 then PCM EFW2.
@@ -171,8 +171,62 @@ both stored heads on the complete independently specified cohort.
 Full long-track results, not just prefixes, are compared. The report
 must show the independent full patch count in both modes and distinct
 expected producing improvement recipes. The report remains evidence
-only, no admission. The harness does not measure process-tree RAM,
-does not validate recovered inputs, and does not execute strict-warning
-real native failures; those remain separate activation checks.
+only, no admission. The default parity run does not measure process-tree RAM. The optional benchmark below does. Recovered inputs and real native strict-warning failures remain separate activation checks.
 The private output directory contains logs and source identities; share
 only the aggregate validation-report.json. No production DB is opened.
+
+
+## Optional full-scanner resource benchmark
+
+Use the same validated scanner/worker, models, registry and manifest; no new
+scanner binary is needed. The external development tool requires psutil
+(tested with 7.2.2); the analyser itself and the default ONNX parity gate
+have no new dependency. Install in a separate Python environment if needed:
+
+```powershell
+python -m venv <private-venv>
+& <private-venv>/Scripts/python.exe -m pip install psutil==7.2.2
+```
+
+Append `--benchmark-repeats 2 --sample-interval-ms 100 --workers 2` to the
+validation invocation above and use that Python executable. This runs four
+fresh isolated scans, alternating patch/PCM order. Three repetitions are
+also supported. Choose worker count appropriate to the host and a cohort
+large enough for actual overlap; use a mix of ordinary and independently
+counted long tracks. The same worker count, one ONNX thread per worker,
+exact model inputs, source bytes and full output vectors must be preserved
+between all trials. Every repeat must pass the full-cohort comparison and
+cross-repeat exact vector comparisons. The report retains individual trial
+values, medians, sample quality and observed concurrency; insufficient
+complete native-child samples fails the benchmark rather than silently
+claiming a zero-memory worker. The preflight rejects known active scanner
+and worker process names; this is a precaution, not an exclusive system
+lock. Run only after the production library scan has ended.
+
+External sampling is independent of track completions and covers the
+single-worker and multi-worker paths, including model initialization.
+For each observation, enumerate the scanner and its descendants, read
+their current resident memory and (Windows only) private bytes, then
+recheck process membership/identity. Discard incomplete snapshots.
+The aggregate peaks are maxima of the sampled sums, not the sum of
+independent per-process peaks. Shared mappings can be counted more than
+once; the counters are non-atomic and sampling can miss transient peaks.
+Private bytes are not resident physical memory. The actual interval can
+be longer than requested; the report records the maximum sampling gap.
+Elapsed time is measured after process launch until observed exit;
+scanner-reported elapsed time is separate. If the sampler observes fewer
+concurrent descendants than requested workers, do not claim a fully
+concurrent benchmark. OS scheduling, file caching and measurement
+overhead remain confounders. No throughput/constant-RAM guarantee or
+automatic performance threshold is inferred.
+
+A timeout or measurement error requests cooperative cancellation of the
+isolated test only; verify process exit before reading the sidecar or
+starting another trial. Previously observed descendants must be gone
+before accepting a measured success. This is observation, not a proof of
+all possible descendant lifetimes. No unrelated process is terminated.
+The aggregate report contains no track paths, audio hashes or PIDs. Test
+directories, raw logs and sidecars remain private. Synthetic subprocess
+tests qualify the measurement code on Linux and Windows; they do not
+establish actual ONNX performance. Actual production-model resource
+results remain outstanding until this benchmark is run.
