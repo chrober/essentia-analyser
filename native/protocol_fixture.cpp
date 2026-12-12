@@ -128,6 +128,15 @@ int main(int argc,char** argv) {
         if (streaming) {
             streaming_reply(path,cap);
             if (path.find("crash")!=std::string::npos) return 9;
+        } else if (path.find("container-open") != std::string::npos) {
+            const std::string message = "AudioLoader: Could not open file fixture";
+            header(1, std::uint32_t(message.size()));
+            std::cout.write(message.data(), message.size());
+            if (path.find("trailing") != std::string::npos) std::cout.put('X');
+            if (path.find("abnormal") != std::string::npos) {
+                std::cout.flush();
+                return 9;
+            }
         } else if (path.find("fail") != std::string::npos) {
             const std::string message = "test worker failure";
             header(1, std::uint32_t(message.size()));
