@@ -1,7 +1,7 @@
 //! Explicit, exact-byte, one-to-one relocation of active feature identities.
 //! Original producing attempts and run recipes remain immutable.
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use std::{collections::{BTreeMap,BTreeSet}, fs, path::Path};
 use crate::{library_discovery, missing_cleanup, scan_progress::ScanProgress,
@@ -93,18 +93,28 @@ fn prior(conn:&Connection, track:&str, h:&Head)->Result<Option<Option<i64>>> {
     let uses:i64=conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1 AND model_id=?2",
         params![attempt,h.id],|r|r.get(0))?;
     if uses!=1 {return Ok(None)}
+    let (Some(mut path),Some(mut ns))=(h.origin.clone(),h.origin_modified) else {return Ok(None)};
+    let mut previous:Option<i64>=None;
     if table_exists(conn,TABLE)? {
-        let last=conn.query_row("SELECT reconciliation_id,to_track,model_key,audio_sha256,file_size,to_modified_ns
+        let mut stmt=conn.prepare("SELECT reconciliation_id,from_track,to_track,model_key,audio_sha256,
+            file_size,from_modified_ns,to_modified_ns,previous_id
             FROM feature_identity_reconciliations WHERE producing_attempt_id=?1 AND model_id=?2
-            ORDER BY reconciliation_id DESC LIMIT 1",params![attempt,h.id],|r|
-            Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?))).optional()?;
-        if let Some((id,dest,key,hash,size,ns))=last {
-            return Ok((dest==track && key==h.key && hash==h.hash && Some(size)==h.size
-                && Some(ns)==h.modified).then_some(Some(id)));
+            ORDER BY reconciliation_id")?;
+        let mut rows=stmt.query(params![attempt,h.id])?;
+        while let Some(row)=rows.next()? {
+            let from:String=row.get(1)?;
+            let to:String=row.get(2)?;
+            if from!=path || from==to || row.get::<_,String>(3)?!=h.key
+                || row.get::<_,String>(4)?!=h.hash || Some(row.get::<_,i64>(5)?)!=h.size
+                || row.get::<_,i64>(6)?!=ns || row.get::<_,Option<i64>>(8)?!=previous {
+                return Ok(None)
+            }
+            previous=Some(row.get(0)?);
+            path=to;
+            ns=row.get(7)?;
         }
     }
-    Ok((h.origin.as_deref()==Some(track) && h.origin_modified==h.modified).then_some(None))
+    Ok((path==track && Some(ns)==h.modified).then_some(previous))
 }
 
 fn clean_side_records(conn:&Connection, track:&str)->Result<bool> {

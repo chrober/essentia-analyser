@@ -2028,6 +2028,93 @@ mod tests {
     }
 
     #[test]
+    fn exact_move_preview_and_repeat_preserve_vectors_and_original_attempt() {
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        std::fs::create_dir(&music).unwrap();
+        let old=music.join("old.flac");
+        std::fs::write(&old,b"original bytes").unwrap();
+        let state=crate::batch::file_stat(&old).unwrap();
+        let mut report=fake_report();
+        report.audio_sha256=sha256_file(&old).unwrap();
+        let profiles=test_profiles(&report);
+        let db=temp.path().join("features.db");
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let run=fixture_run(&conn,&profiles);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",
+            params![serde_json::json!({"source_root":music}).to_string(),run]).unwrap();
+        persist_with_history(&mut conn,"old.flac",&report,Some(state),Some(run)).unwrap();
+        let original:(i64,String,Vec<u8>)=conn.query_row("SELECT l.attempt_id,t.analyzed_at,t.scores_f32_le
+            FROM feature_tracks t JOIN feature_attempt_links l USING(track_file,model_id)
+            WHERE t.model_id='genre'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        std::fs::rename(&old,music.join("new.flac")).unwrap();
+        std::fs::write(music.join("different.flac"),b"changed! bytes").unwrap();
+        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+        let mut progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        let keys=vec!["new.flac".to_owned(),"different.flac".to_owned()];
+        drop(conn);
+        let before=std::fs::read(&db).unwrap();
+        let mut ro=storage::open_readonly_scan_db(&db).unwrap().unwrap();
+        let current=|c:&Connection,k:&str,st|is_scan_complete(c,k,&profiles,st,None,report.preprocessing_version);
+        let preview=crate::track_reconciliation::reconcile(&mut ro,&music,&keys,&requested,None,&mut progress,current).unwrap();
+        assert_eq!((preview.matched_tracks,preview.matched_feature_rows,preview.moved_tracks),(1,2,0));
+        assert!(preview.protected.contains("old.flac"));
+        assert_eq!(preview.hashed_candidates,2);
+        let cleanup=crate::missing_cleanup::reconcile_protected(&mut ro,&music,&keys,true,
+            &preview.protected,Some("new.flac"),&mut progress).unwrap();
+        assert_eq!(cleanup.missing_tracks,0);
+        drop(ro);
+        assert_eq!(before,std::fs::read(&db).unwrap());
+        conn=storage::open_scan_db(&db).unwrap();
+        let applied=crate::track_reconciliation::reconcile(&mut conn,&music,&keys,&requested,Some(run),&mut progress,current).unwrap();
+        assert_eq!(applied.moved_tracks,1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let new:(i64,String,Vec<u8>)=conn.query_row("SELECT l.attempt_id,t.analyzed_at,t.scores_f32_le
+            FROM feature_tracks t JOIN feature_attempt_links l USING(track_file,model_id)
+            WHERE t.model_id='genre'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(original,new);
+        assert_eq!(incremental_decision(&conn,"new.flac",&profiles,
+            crate::batch::file_stat(&music.join("new.flac")).unwrap(),None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
+        std::fs::rename(music.join("new.flac"),music.join("again.flac")).unwrap();
+        let keys=vec!["again.flac".to_owned(),"different.flac".to_owned()];
+        assert_eq!(crate::track_reconciliation::reconcile(&mut conn,&music,&keys,&requested,Some(run),&mut progress,current).unwrap().moved_tracks,1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_identity_reconciliations WHERE previous_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        // Reopening with the new writer accepts the lazy additive table.
+        drop(conn);
+        drop(storage::open_scan_db(&db).unwrap());
+    }
+
+    #[test]
+    fn exact_move_duplicate_destinations_are_protected_from_cleanup() {
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        std::fs::create_dir(&music).unwrap();
+        let old=music.join("old.flac");
+        std::fs::write(&old,b"same bytes").unwrap();
+        let state=crate::batch::file_stat(&old).unwrap();
+        let mut report=fake_report();
+        report.audio_sha256=sha256_file(&old).unwrap();
+        let profiles=test_profiles(&report);
+        let mut conn=storage::open_scan_db(&temp.path().join("features.db")).unwrap();
+        let run=fixture_run(&conn,&profiles);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",
+            params![serde_json::json!({"source_root":music}).to_string(),run]).unwrap();
+        persist_with_history(&mut conn,"old.flac",&report,Some(state),Some(run)).unwrap();
+        std::fs::rename(&old,music.join("one.flac")).unwrap();
+        std::fs::copy(music.join("one.flac"),music.join("two.flac")).unwrap();
+        let keys=vec!["one.flac".to_owned(),"two.flac".to_owned()];
+        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+        let mut p=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        let result=crate::track_reconciliation::reconcile(&mut conn,&music,&keys,&requested,Some(run),&mut p,
+            |c,k,st|is_scan_complete(c,k,&profiles,st,None,report.preprocessing_version)).unwrap();
+        assert_eq!((result.ambiguous_hash_groups,result.moved_tracks),(1,0));
+        assert_eq!(crate::missing_cleanup::reconcile_protected(&mut conn,&music,&keys,false,&result.protected,None,&mut p).unwrap().missing_tracks,0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+
+    #[test]
     fn cancellation_drains_already_admitted_results_through_sqlite_writer() {
         let db=history_fixture_db();
         let marker=db.with_extension("stop");
