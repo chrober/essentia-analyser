@@ -16,6 +16,7 @@ const MAX_PATCHES: usize = 2_048; // about 96 MiB in Float32 payload
 const MAX_ERROR_BYTES: usize = 4_096;
 const VALUES_PER_PATCH: usize = preprocess::PATCH_FRAMES * preprocess::MEL_BANDS;
 pub const CPP_PREPROCESSING: &str = "experimental-essentia-cpp-dsp-v1-unvalidated";
+pub const RECOVERY_PREPROCESSING: &str = "experimental-essentia-cpp-dsp-v1-decoder-guard-accept-container-recovery-v1-unvalidated";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +35,7 @@ impl DecoderPolicy {
 }
 
 pub fn guarded_policy(preprocessing: &str) -> Option<DecoderPolicy> {
+    if preprocessing == RECOVERY_PREPROCESSING { return Some(DecoderPolicy::Accept); }
     [DecoderPolicy::Reject, DecoderPolicy::Accept].into_iter()
         .find(|policy| policy.preprocessing() == preprocessing)
 }
@@ -45,6 +47,8 @@ pub struct DecoderDiagnostics {
     pub stderr_lines: u64,
     pub warning_messages: Vec<String>,
     pub other_stderr_messages: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<crate::container_recovery::Evidence>,
 }
 
 const MAX_CAPTURE_MESSAGES: usize = 64;
@@ -53,7 +57,7 @@ const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 impl DecoderDiagnostics {
     pub fn new(policy: DecoderPolicy) -> Self {
         Self { policy, warning_count: 0, stderr_lines: 0,
-            warning_messages: Vec::new(), other_stderr_messages: Vec::new() }
+            warning_messages: Vec::new(), other_stderr_messages: Vec::new(), recovery: None }
     }
 
     pub fn warning_messages_omitted(&self) -> u64 {
@@ -80,6 +84,9 @@ impl DecoderDiagnostics {
     pub fn console_messages(&self) -> String {
         use std::fmt::Write as _;
         let mut output = String::new();
+        if let Some(recovery) = &self.recovery {
+            let _ = write!(output, "\n  Container recovery: {} ({} bytes; SHA256 {})", recovery.method, recovery.extracted_bytes, recovery.extracted_sha256);
+        }
         for (label, messages, omitted) in [
             ("FFmpeg/AudioLoader", &self.warning_messages, self.warning_messages_omitted()),
             ("Native stderr", &self.other_stderr_messages, self.other_stderr_messages_omitted()),
@@ -173,6 +180,7 @@ pub enum BackendChoice {
         deployment_sha256: Option<String>,
         timeout_seconds: u64,
         decoder_policy: Option<DecoderPolicy>,
+        container_recovery: bool,
     },
 }
 
@@ -261,7 +269,7 @@ impl BackendChoice {
                 let deployment_sha256 = None;
                 Ok(Self::Essentia {
                     executable, worker_sha256, deployment_sha256, timeout_seconds,
-                    decoder_policy: None,
+                    decoder_policy: None, container_recovery: false,
                 })
             }
             ("rust", Some(_)) => bail!("--essentia-worker requires --audio-backend essentia"),
@@ -284,9 +292,22 @@ impl BackendChoice {
         }
         Ok(self)
     }
+    pub fn with_container_recovery(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            match &mut self {
+                Self::Essentia { decoder_policy: Some(DecoderPolicy::Accept), container_recovery, .. } => *container_recovery = true,
+                _ => bail!("--container-recovery requires --audio-backend essentia and --decoder-warning-policy accept"),
+            }
+        }
+        Ok(self)
+    }
+    pub fn recovery_enabled(&self) -> bool {
+        matches!(self, Self::Essentia { container_recovery: true, .. })
+    }
     pub fn preprocessing(&self) -> &'static str {
         match self {
             Self::Rust => crate::audio_decode::RUST_PREPROCESSING,
+            Self::Essentia { container_recovery: true, .. } => RECOVERY_PREPROCESSING,
             Self::Essentia { decoder_policy: Some(policy), .. } => policy.preprocessing(),
             Self::Essentia { .. } => CPP_PREPROCESSING,
         }
@@ -335,6 +356,7 @@ pub struct EssentiaWorker {
     child: Option<ChildIo>,
     timeout: Duration,
     decoder_policy: Option<DecoderPolicy>,
+    container_recovery: bool,
 }
 
 impl EssentiaWorker {
@@ -344,11 +366,16 @@ impl EssentiaWorker {
     }
 
     pub fn with_timeout(executable: PathBuf, timeout: Duration) -> Self {
-        Self { executable, child: None, timeout, decoder_policy: None }
+        Self { executable, child: None, timeout, decoder_policy: None, container_recovery: false }
     }
 
     pub fn with_decoder_policy(mut self, policy: Option<DecoderPolicy>) -> Self {
         self.decoder_policy = policy;
+        self
+    }
+
+    pub fn with_container_recovery(mut self, enabled: bool) -> Self {
+        self.container_recovery = enabled;
         self
     }
 
@@ -387,10 +414,12 @@ impl EssentiaWorker {
                 input.flush()?;
                 // EOF terminates the worker after the sole request.
                 drop(input);
-                let result = read_response(&mut output, max_patches)?;
+                let result = read_response(&mut output, max_patches);
+                // A well-formed status-1 response must also be followed by EOF.
+                if result.as_ref().err().is_some_and(|e| e.downcast_ref::<NativeFrontendError>().is_none()) { return result; }
                 let mut extra = [0u8; 1];
                 if output.read(&mut extra)? != 0 { bail!("Unexpected trailing native response bytes"); }
-                Ok(result)
+                result
             })();
             let _ = tx.send(result);
         });
@@ -456,6 +485,7 @@ impl EssentiaWorker {
     }
 
     pub fn analyze(&mut self, path: &Path, max_patches: Option<usize>) -> Result<NativePatches> {
+        let source = path;
         let path = path.to_str().context("Essentia worker needs a UTF-8 source path")?;
         if path.is_empty() || path.contains('\0') || path.len() > MAX_PATH_BYTES {
             bail!("Native worker source path invalid or too long");
@@ -465,7 +495,26 @@ impl EssentiaWorker {
             bail!("Essentia patch limit must be between 1 and {MAX_PATCHES}, or omitted");
         }
         if let Some(policy) = self.decoder_policy {
-            return self.analyze_guarded(path.as_bytes().to_vec(), cap, max_patches, policy);
+            let first = self.analyze_guarded(path.as_bytes().to_vec(), cap, max_patches, policy);
+            let error = match first {
+                Err(error) if self.container_recovery && policy == DecoderPolicy::Accept
+                    && is_decoder_open_failure(&error) => error,
+                other => return other,
+            };
+            let original_error = format!("{error:#}");
+            let recovery = crate::container_recovery::extract(source, original_error.clone())
+                .with_context(|| format!("Container recovery extraction failed after {original_error}"))?;
+            let Some(recovery) = recovery else { return Err(error); };
+            let recovered_path = recovery.path.to_str().context("Recovery path is not UTF-8")?;
+            if recovered_path.is_empty() || recovered_path.len() > MAX_PATH_BYTES || recovered_path.contains('\0') {
+                bail!("Recovery path invalid");
+            }
+            // One fresh guarded worker, same native build and DSP. No recursion.
+            let mut result = self.analyze_guarded(recovered_path.as_bytes().to_vec(), cap, max_patches, policy)
+                .with_context(|| format!("Container recovery retry failed after {original_error}"))?;
+            result.decoder_diagnostics.as_mut().context("Missing recovery diagnostics")?
+                .recovery = Some(recovery.evidence.clone());
+            return Ok(result);
         }
         self.start()?;
         let mut io = self.child.take().context("Missing Essentia worker")?;
@@ -534,6 +583,19 @@ fn u64le(input: &mut impl Read) -> Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+#[derive(Debug)]
+struct NativeFrontendError(String);
+impl std::fmt::Display for NativeFrontendError {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f,"Essentia C++ frontend error: {}",self.0)
+    }
+}
+impl std::error::Error for NativeFrontendError {}
+fn is_decoder_open_failure(error:&anyhow::Error)->bool {
+    error.downcast_ref::<NativeFrontendError>()
+        .is_some_and(|e| e.0.starts_with("AudioLoader: Could not open file "))
+}
+
 fn read_response(input: &mut impl Read, requested_cap: Option<usize>) -> Result<NativePatches> {
     let mut header = [0u8; 5];
     input.read_exact(&mut header).context("Truncated Essentia response header")?;
@@ -547,7 +609,7 @@ fn read_response(input: &mut impl Read, requested_cap: Option<usize>) -> Result<
             let mut error = vec![0u8; count];
             input.read_exact(&mut error).context("Truncated native worker error")?;
             let message = String::from_utf8(error).context("Invalid worker error UTF-8")?;
-            bail!("Essentia C++ frontend error: {message}");
+            return Err(NativeFrontendError(message).into());
         }
         0 => {
             if count == 0 || count > MAX_PATCHES || requested_cap.is_some_and(|c| count > c) {
@@ -838,6 +900,56 @@ mod tests {
         assert!(worker.analyze(Path::new("hang.wav"), None).is_err());
         assert!(worker.analyze(Path::new("crash.wav"), None).is_err());
         assert!(worker.analyze(Path::new("good.wav"), None).is_ok());
+    }
+
+    #[test]
+    fn guarded_recovery_is_opt_in_narrow_and_requires_complete_open_failure() {
+        let Some(exe) = std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else { return; };
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = crate::container_recovery::tests::fixture();
+        let path = dir.path().join("container-open.mp3");
+        std::fs::write(&path,&bytes).unwrap();
+        let worker = || EssentiaWorker::with_timeout(PathBuf::from(&exe), Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Accept));
+        let err = worker().analyze(&path,Some(1)).err().unwrap();
+        assert!(is_decoder_open_failure(&err));
+        let mut enabled = worker().with_container_recovery(true);
+        let recovered = enabled.analyze(&path,Some(1)).unwrap();
+        let evidence = recovered.decoder_diagnostics.unwrap().recovery.unwrap();
+        assert_eq!(evidence.improvement_id,crate::container_recovery::ID);
+        assert_eq!(evidence.source_offset,12);
+        assert_eq!(evidence.extracted_bytes,(bytes.len()-12) as u64);
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        assert_eq!(recovered.patches.len(),1);
+        for name in ["container-open-trailing.mp3","container-open-abnormal.mp3","fail.mp3"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p,&bytes).unwrap();
+            assert!(enabled.analyze(&p,Some(1)).is_err(),"{name}");
+        }
+        let invalid = dir.path().join("container-open-invalid.mp3");
+        std::fs::write(&invalid,b"not a container").unwrap();
+        assert!(enabled.analyze(&invalid,Some(1)).is_err());
+        let ordinary = dir.path().join("ordinary.mp3");
+        std::fs::write(&ordinary,&bytes).unwrap();
+        assert!(enabled.analyze(&ordinary,Some(1)).unwrap().decoder_diagnostics.unwrap().recovery.is_none());
+        let mut reject = EssentiaWorker::with_timeout(PathBuf::from(&exe), Duration::from_secs(10))
+            .with_decoder_policy(Some(DecoderPolicy::Reject)).with_container_recovery(true);
+        assert!(reject.analyze(&path,Some(1)).is_err());
+    }
+
+    #[test]
+    fn recovery_profile_remains_distinct_and_never_implicit() {
+        let base = BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"a".repeat(64),
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,container_recovery:false };
+        assert!(base.clone().with_container_recovery(true).is_err());
+        assert!(base.clone().with_decoder_policy(Some("reject")).unwrap().with_container_recovery(true).is_err());
+        assert!(BackendChoice::Rust.with_container_recovery(true).is_err());
+        let accept = base.with_decoder_policy(Some("accept")).unwrap();
+        let enabled = accept.clone().with_container_recovery(true).unwrap();
+        assert!(!accept.recovery_enabled());
+        assert!(enabled.recovery_enabled());
+        assert_ne!(accept.preprocessing(),enabled.preprocessing());
+        assert_eq!(guarded_policy(enabled.preprocessing()),Some(DecoderPolicy::Accept));
     }
 
     #[test]
