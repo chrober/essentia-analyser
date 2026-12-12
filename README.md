@@ -16,14 +16,14 @@ Our own source is MIT-licensed (subject to source provenance review); that licen
 
 ## Applications included
 
-- **`essentia-analyser`** (`essentia-analyser.exe` on Windows): existing Rust CLI for decoding/analysis orchestration, persistent feature extraction, bounded fixed and auto worker parallelism, ONNX Runtime, model fingerprinting and SQLite sidecars. The CLI binary and Cargo package now use the repository's own name. Its existing subcommands and flags remain unchanged.
+- **`essentia-analyser`** (`essentia-analyser.exe` on Windows): existing Rust CLI for decoding/analysis orchestration, persistent feature extraction, bounded fixed and auto worker parallelism, ONNX Runtime, model fingerprinting and SQLite sidecars. The CLI binary and Cargo package now use the repository's own name. The feature scanner is the only supported persistent analysis path; read-only diagnostic probes remain available.
 - **`essentia-worker`** (`essentia-worker.exe` on Windows): existing *original Essentia C++* worker source in `native/essentia_cpp_worker.cpp`. Compiled independently using CMake against a separately provisioned pinned upstream MTG Essentia library and native codec dependencies. On-demand when the CLI selects `--audio-backend essentia --essentia-worker <path>`.
 
 These binaries are **not** produced together automatically by `cargo build`. The C++ worker has its own prerequisites and build pipeline. Neither application is part of `essentia-similarity`: that independent project consumes **precomputed features**, not audio files or ONNX weights.
 
 ## Application architecture and CLI
 
-The first branch copies the complete application `src/`, `native/`, model-registry, `Cargo.lock`, existing tests, technical scripts and historical scanner documentation from the frozen, audited source commit. **No changes to the native IPC protocol, feature SQLite v3 schema, exact feature keys, worker scheduling or analysis defaults.** The scanner's **current** Rust CLI is now `essentia-analyser` (formerly `bliss-mood`), and the native CMake worker target is `essentia-worker` (formerly `bliss-essentia-worker`). The IPC protocol, worker flags and SQLite v3 feature schema have not been changed by this executable rename. See [rename and local migration instructions](docs/executable-renaming.md).
+The current Rust CLI is `essentia-analyser` (formerly `bliss-mood`); the native CMake worker target is `essentia-worker`. The current writable database is schema v4. Existing v3 feature databases require explicit migration without recomputing features. See [pre-release compatibility and database migration](docs/schema-v4-consolidation.md). The historical [executable renaming](docs/executable-renaming.md) document describes the earlier extraction, not the current CLI contract.
 
 ```bash
 cargo test --locked
@@ -46,7 +46,7 @@ The previous `.github/workflows` are **not automatically enabled** here. The new
 
 | Repository | Owner |
 | --- | --- |
-| [`essentia-analyser`](https://github.com/chrober/essentia-analyser) | Audio decoding / native worker orchestration / ONNX inference / SQLite v3 feature production |
+| [`essentia-analyser`](https://github.com/chrober/essentia-analyser) | Audio decoding / native worker orchestration / ONNX inference / SQLite v4 feature production |
 | [`essentia-similarity`](https://github.com/chrober/essentia-similarity) | Generic reusable scoring core / read-only feature store / Shadow evaluator |
 | [`bliss-mood-poc`](https://github.com/chrober/bliss-mood-poc) | Research laboratory: all exploratory studies, benchmarks, WP1/WP2/WP3 |
 | [`bliss-guidance-essentia`](https://github.com/chrober/bliss-guidance-essentia) | Native Bliss SPI v2 provider (currently shadow-neutral) |

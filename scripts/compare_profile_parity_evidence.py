@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only, bounded exact-parity evidence for two isolated schema-v3 cohorts.
+"""Read-only, bounded exact-parity evidence for two isolated schema-v3/v4 cohorts.
 
 No profile admission, no key aliasing, no migration, no library access.
 """
@@ -72,7 +72,7 @@ def extract(path):
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as conn:
         conn.execute('PRAGMA query_only=ON')
         conn.execute('BEGIN')
-        require(conn.execute('PRAGMA user_version').fetchone()[0] == 3, 'Schema v3 required')
+        require(conn.execute('PRAGMA user_version').fetchone()[0] in (3, 4), 'Schema v3 or v4 required')
         require(conn.execute('PRAGMA quick_check').fetchall() == [('ok',)], 'Invalid SQLite database')
         require(conn.execute('PRAGMA foreign_key_check').fetchone() is None, 'Foreign key violation')
         n = conn.execute('SELECT COUNT(*) FROM feature_tracks').fetchone()[0]

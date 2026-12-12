@@ -471,7 +471,7 @@ pub fn parity_output(
     }))
 }
 
-/// Versioned model-independent scores; never changes the legacy mood_tracks table.
+/// Versioned model-independent scores.
 pub fn persist(
     db_path: &Path, track_key: &str, report: &FeatureReport,
     state: Option<(i64, i64)>,
@@ -1315,26 +1315,12 @@ fn reconcile_catalogue(
     conn:Option<&mut Connection>, options:&ScanOptions<'_>, profiles:&[Profile], tracks:&[String],
     run_id:Option<i64>, progress:&mut ScanProgress,
 ) -> Result<(Option<crate::track_reconciliation::MoveReport>,Option<crate::missing_cleanup::CleanupReport>)> {
-    let Some(db)=conn else {
-        return Ok((options.reconcile_moved.then(crate::track_reconciliation::MoveReport::default),
-            options.remove_missing.then(crate::missing_cleanup::CleanupReport::default)));
-    };
-    let moved=if options.reconcile_moved {
-        let root=options.source_root.context("Reconciliation requires --source-root")?;
-        let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
-        Some(crate::track_reconciliation::reconcile(db,root,tracks,&requested,run_id,progress,
-            |conn,track,state|is_scan_complete(conn,track,profiles,state,None,options.backend.preprocessing()))?)
-    } else {None};
-    let cleanup=if options.remove_missing {
-        let root=options.source_root.context("Missing cleanup requires --source-root")?;
-        Some(if let Some(report)=&moved {
-            crate::missing_cleanup::reconcile_protected(db,root,tracks,options.dry_run,
-                &report.protected,report.planned.keys().next().map(String::as_str),progress)?
-        } else {
-            crate::missing_cleanup::reconcile(db,root,tracks,options.dry_run,progress)?
-        })
-    } else {None};
-    Ok((moved,cleanup))
+    let requested=profiles.iter().map(|p|(p.descriptor.id.clone(),p.model_key.clone())).collect();
+    crate::library_maintenance::prepare(conn,crate::library_maintenance::Options {
+        source_root:options.source_root,reconcile_moved:options.reconcile_moved,
+        remove_missing:options.remove_missing,dry_run:options.dry_run,
+    },tracks,&requested,run_id,progress,
+        |conn,track,state|is_scan_complete(conn,track,profiles,state,None,options.backend.preprocessing()))
 }
 
 pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
@@ -2099,7 +2085,7 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE track_file='old.flac'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_identity_reconciliations WHERE previous_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        // Reopening with the new writer accepts the lazy additive table.
+        // Reopening with the v4 writer retains the reconciliation table.
         drop(conn);
         drop(storage::open_scan_db(&db).unwrap());
     }
@@ -2195,8 +2181,8 @@ mod tests {
         let mut conn = storage::open_scan_db(&db).unwrap();
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         persist_into(&mut conn,"unknown.mp3",&report,None).unwrap();
-        // Simulate the existing v3 database before this branch.
-        conn.execute_batch("DROP TABLE feature_retired_tracks; DROP TABLE feature_attempt_links;
+        // Simulate the existing v3 database before history was introduced.
+        conn.execute_batch("PRAGMA user_version=3; DROP TABLE feature_identity_reconciliations; DROP TABLE feature_retired_tracks; DROP TABLE feature_attempt_links;
             DROP TABLE analysis_attempts; DROP TABLE analysis_runs;").unwrap();
         drop(conn);
         let ro = storage::open_readonly_scan_db(&db).unwrap().unwrap();
@@ -2221,6 +2207,8 @@ mod tests {
         assert!(!select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("incompatible")).unwrap());
         assert!(!crate::scan_history::has_history(&ro).unwrap());
         drop(ro);
+        assert!(storage::open_scan_db(&db).is_err());
+        storage::migrate_db(&db,false).unwrap();
         let conn = storage::open_scan_db(&db).unwrap();
         assert!(crate::scan_history::has_history(&conn).unwrap());
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),4);
@@ -2411,37 +2399,22 @@ mod tests {
     }
 
     #[test]
-    fn generic_storage_preserves_legacy_rows_and_other_models() {
+    fn generic_storage_preserves_other_models() {
         let db = std::env::temp_dir().join(format!(
             "essentia-analyser-feature-test-{}-{}.db", std::process::id(),
             std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
         ));
-        let legacy = crate::Report {
-            schema_version: 1, preprocessing_version: PREPROCESSING,
-            classification_model: "mood.onnx",
-            embedding_model: "encoder.onnx",
-            audio_path: "song.flac".to_owned(),
-            audio_sha256: "c".repeat(64),
-            models_sha256: BTreeMap::from([("mood.onnx".to_owned(), "b".repeat(64))]),
-            sample_rate: 16000, patches_analyzed: 5, threads: 1,
-            aggregation: AGGREGATION, validated_against_essentia: false,
-            timings: Timing { decode_seconds: 0.0, features_seconds: 0.0,
-                hash_seconds: 0.0, model_load_seconds: 0.0, inference_seconds: 0.0, total_seconds: 0.0 },
-            scores: (0..56).map(|i| (format!("label{i:03}"), 0.1)).collect(),
-        };
         let key = "Artist/Album/song.flac";
-        storage::persist(&db, key, &legacy).unwrap();
         let report = fake_report();
         persist(&db, key, &report, Some((5000, 12345))).unwrap();
         let conn = Connection::open(&db).unwrap();
-        let (legacy_count, feature_count, catalog_count, state_count): (i64, i64, i64, i64) =
+        let (feature_count, catalog_count, state_count): (i64, i64, i64) =
             (
-                conn.query_row("SELECT count(*) FROM mood_tracks", [], |r| r.get(0)).unwrap(),
                 conn.query_row("SELECT count(*) FROM feature_tracks", [], |r| r.get(0)).unwrap(),
                 conn.query_row("SELECT count(*) FROM feature_models", [], |r| r.get(0)).unwrap(),
                 conn.query_row("SELECT count(*) FROM feature_track_state", [], |r| r.get(0)).unwrap(),
             );
-        assert_eq!((legacy_count, feature_count, catalog_count, state_count), (1, 2, 2, 2));
+        assert_eq!((feature_count, catalog_count, state_count), (2, 2, 2));
         let lengths = conn.prepare(
             "SELECT model_id, length(scores_f32_le) FROM feature_tracks ORDER BY model_id",
         ).unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))

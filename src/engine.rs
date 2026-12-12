@@ -9,7 +9,6 @@ use crate::{ffmpeg_pcm_mono_16k, preprocess, sha256_file, Report, Timing, CLASSI
 pub struct ModelProfile {
     pub labels: Vec<String>,
     pub hashes: BTreeMap<String, String>,
-    pub model_key: String,
     encoder_path: PathBuf,
     classifier_path: PathBuf,
 }
@@ -37,14 +36,7 @@ impl ModelProfile {
         let mut hashes = BTreeMap::new();
         hashes.insert(ENCODER.to_owned(), sha256_file(&encoder_path)?);
         hashes.insert(CLASSIFIER.to_owned(), sha256_file(&classifier_path)?);
-        let model_key = crate::storage::model_key_for(
-            ENCODER, CLASSIFIER, &hashes,
-            crate::audio_decode::RUST_PREPROCESSING,
-            "arithmetic_mean_of_per_patch_sigmoid_scores",
-            &labels,
-            false,
-        )?;
-        Ok(Self { labels, hashes, model_key, encoder_path, classifier_path })
+        Ok(Self { labels, hashes, encoder_path, classifier_path })
     }
 }
 

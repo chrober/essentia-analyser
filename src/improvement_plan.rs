@@ -58,8 +58,8 @@ pub fn inspect(path:&Path, selected:&str,include_tracks:bool)->Result<Plan>{
 }
 
 fn inspect_connection(conn:&Connection,ids:Vec<String>,include_tracks:bool)->Result<Plan>{
-    if conn.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?!=3 || !table(conn,"feature_tracks")? {
-        bail!("Improvement report requires feature schema v3");
+    if !crate::storage::readable_feature_schema(conn.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?) || !table(conn,"feature_tracks")? {
+        bail!("Improvement report requires feature schema v3 or v4");
     }
     let wanted:BTreeSet<&str>=ids.iter().map(String::as_str).collect();
     let mut current:BTreeMap<String,BTreeSet<String>>=BTreeMap::new();

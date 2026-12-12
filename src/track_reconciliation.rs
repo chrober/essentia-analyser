@@ -8,9 +8,8 @@ use crate::{library_discovery, missing_cleanup, scan_progress::ScanProgress,
     source_guard::SourceEvidence};
 
 pub const TABLE: &str = "feature_identity_reconciliations";
-// Lazy additive schema: do not introduce a table into existing sidecars until
-// the first actual move. Older writers deliberately reject unknown tables.
-const SCHEMA: &str = r#"
+// Required in schema v4; v3 previews may have no relocation table.
+pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS feature_identity_reconciliations(
     reconciliation_id INTEGER PRIMARY KEY,
     run_id INTEGER NOT NULL REFERENCES analysis_runs(run_id),
@@ -268,7 +267,6 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
         library_discovery::checked_path(&root_real,&candidate.key)?;
         candidate.proof.verify_still_current(Some(candidate.state))?;
         if let Some(run_id)=run {
-            conn.execute_batch(SCHEMA)?;
             move_rows(conn,run_id,old_key,&candidate.key,heads,candidate.state)?;
             report.moved_tracks+=1;
         }

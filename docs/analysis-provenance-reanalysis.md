@@ -40,7 +40,7 @@ can select already processed tracks again; use manifest batches for resumability
 Incompatible selection naturally shrinks as migration succeeds.
 The embedding export path remains an explicit request for missing cached embeddings.
 
-## Additive SQLite v3 history
+## Analysis history (introduced in SQLite v3)
 
 analysis_runs holds analyser package version, executable SHA-256 if obtainable,
 effective preprocessing identity, native worker/deployment checksums, requested
@@ -77,8 +77,7 @@ failure codes and improvement rules (explicit --reanalyse improved), decoded
 sample/duration and fallback path telemetry, run completion state, semantic
 profile compatibility evidence, generation migration, retry/resume plans.
 Long-track and unusual-container work and exact native parity remain separate.
-Database additions are readable by existing v3 readers that ignore extra tables;
-older scanner writers reject unknown tables. Backup before using new writer.
+The current writer uses schema v4. See [explicit migration and pre-release compatibility policy](schema-v4-consolidation.md). Backup before migrating an existing v3 sidecar.
 
 Additional observations: successful attempts include analysis sample rate and
 reported timings; run metadata includes actual model label order, model hashes,

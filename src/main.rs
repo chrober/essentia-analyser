@@ -5,6 +5,7 @@ mod source_guard;
 mod engine;
 mod batch;
 mod library_discovery;
+mod library_maintenance;
 mod missing_cleanup;
 mod track_reconciliation;
 mod features;
@@ -76,6 +77,7 @@ enum Action {
         #[arg(long, default_value_t = 32)]
         max_frames: usize,
     },
+    /// Read-only Mood/Theme reference probe for historical numerical parity research.
     Analyze {
         /// Source audio file (never modified).
         source: PathBuf,
@@ -89,12 +91,6 @@ enum Action {
         threads: usize,
         #[arg(long)]
         json: bool,
-        /// Optional separate SQLite sidecar to store result (never modifies bliss.db).
-        #[arg(long)]
-        db: Option<PathBuf>,
-        /// Exact TracksV2.File path on the target Lyrion system, required with --db.
-        #[arg(long)]
-        track_key: Option<String>,
     },
     /// Generic, opt-in classifier inference. All heads share the same 1280D EffNet embeddings.
     AnalyzeFeatures {
@@ -139,7 +135,7 @@ enum Action {
         #[arg(long)]
         track_key: Option<String>,
     },
-    /// Incremental, model-independent sidecar analysis; legacy mood_tracks remain untouched.
+    /// Incremental, model-independent feature analysis and library maintenance.
     ScanFeatures {
         /// Optional Bliss catalogue instead of recursive filesystem discovery.
         #[arg(long, conflicts_with = "tracks_file", required_unless_present_any = ["tracks_file", "source_root"])]
@@ -314,41 +310,12 @@ enum Action {
         #[arg(long, default_value_t = 1)]
         threads: usize,
     },
-    /// Compare stored Mood tracks with eligible tracks in an existing Bliss database.
-    DbCoverage {
+    /// Explicit, lossless upgrade of an existing feature sidecar (no audio analysis).
+    MigrateDb {
         #[arg(long)]
         db: PathBuf,
-        #[arg(long)]
-        bliss_db: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Incrementally analyze Lyrion's Bliss library into mood.db.
-    Scan {
-        #[arg(long)]
-        bliss_db: PathBuf,
-        #[arg(long)]
-        db: PathBuf,
-        #[arg(long, default_value = "models")]
-        models_dir: PathBuf,
-        /// Optional prefix from absolute Bliss track paths; OMIT when TracksV2.File is relative.
-        #[arg(long, requires = "source_root")]
-        library_root: Option<String>,
-        /// Music directory on this machine; supports UNC paths on Windows.
-        #[arg(long)]
-        source_root: Option<PathBuf>,
-        /// Process exactly this TracksV2.File key (useful for a single-song smoke test).
-        #[arg(long)]
-        only_track: Option<String>,
-        /// Maximum newly analyzed tracks in this run (useful for Pi/quick tests).
-        #[arg(long)]
-        max_new: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        threads: usize,
         #[arg(long)]
         dry_run: bool,
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -485,32 +452,8 @@ fn main() -> Result<()> {
             });
             println!("{}", serde_json::to_string(&output)?);
         }
-        Action::Analyze {
-            source,
-            models_dir,
-            max_patches,
-            threads,
-            json,
-            db,
-            track_key,
-        } => {
-            if db.is_some() != track_key.is_some() {
-                bail!("--db and --track-key must be specified together");
-            }
-            let (report, evidence) = if db.is_some() {
-                let (report, proof) = source_guard::analyse_checked(&source, None,
-                    || analyze(&source, &models_dir, max_patches, threads),
-                    |r| r.audio_sha256.clone(),
-                )?;
-                (report, Some(proof))
-            } else {
-                (analyze(&source, &models_dir, max_patches, threads)?, None)
-            };
-            if let (Some(db_path), Some(key)) = (db.as_deref(), track_key.as_deref()) {
-                evidence.as_ref().context("Missing source stability evidence")?
-                    .verify_still_current(None)?;
-                storage::persist(db_path, key, &report)?;
-            }
+        Action::Analyze { source, models_dir, max_patches, threads, json } => {
+            let report=analyze(&source,&models_dir,max_patches,threads)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -709,35 +652,8 @@ fn main() -> Result<()> {
             let output = features::parity_output(&vectors, &profiles.remove(0), threads)?;
             println!("{}", serde_json::to_string(&output)?);
         }
-        Action::DbCoverage { db, bliss_db, json } => {
-            let result = storage::coverage(&db, &bliss_db)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                println!("{result:#?}");
-            }
-        }
-        Action::Scan {
-            bliss_db, db, models_dir, library_root, source_root, only_track, max_new, threads, dry_run, json
-        } => {
-            let summary = batch::scan(batch::ScanOptions {
-                bliss_db: &bliss_db,
-                mood_db: &db,
-                models_dir: &models_dir,
-                source_root: source_root.as_deref(),
-                library_root: library_root.as_deref(),
-                max_new, threads, dry_run,
-                only_track: only_track.as_deref(),
-            })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
-            } else {
-                println!("{summary:#?}");
-            }
-            if summary.failures > 0 || summary.missing_files > 0 {
-                bail!("Mood scan completed with {} failures and {} unavailable files",
-                    summary.failures, summary.missing_files);
-            }
+        Action::MigrateDb { db, dry_run } => {
+            println!("{}",serde_json::to_string_pretty(&storage::migrate_db(&db,dry_run)?)?);
         }
     }
     Ok(())
@@ -747,6 +663,15 @@ fn main() -> Result<()> {
 mod manifest_cli_tests {
     use super::{Action, Cli};
     use clap::Parser;
+
+    #[test]
+    fn obsolete_mood_database_cli_is_removed() {
+        assert!(Cli::try_parse_from(["essentia-analyser","scan","--db","x"]).is_err());
+        assert!(Cli::try_parse_from(["essentia-analyser","db-coverage","--db","x"]).is_err());
+        assert!(Cli::try_parse_from(["essentia-analyser","analyze","x.mp3","--db","x"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["essentia-analyser","migrate-db","--db","x","--dry-run"]).unwrap().action,
+            Action::MigrateDb{dry_run:true,..}));
+    }
 
     #[test]
     fn legacy_dynamic_flags_are_rejected_not_silently_ignored() {

@@ -207,8 +207,8 @@ pub fn inspect(database: &Path, include_tracks: bool) -> Result<DiagnosticReport
 
 fn inspect_connection(conn: &Connection, include_tracks: bool) -> Result<DiagnosticReport> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != 3 || !has_table(conn,"feature_tracks")? || !has_table(conn,"feature_track_state")? {
-        bail!("Diagnostic inventory requires a feature sidecar with schema v3");
+    if !crate::storage::readable_feature_schema(version) || !has_table(conn,"feature_tracks")? || !has_table(conn,"feature_track_state")? {
+        bail!("Diagnostic inventory requires a feature sidecar with schema v3 or v4");
     }
     let has_diagnostics = has_table(conn,"feature_decode_diagnostics")?;
     let has_messages = has_diagnostics && has_table(conn,"feature_decode_messages")?;

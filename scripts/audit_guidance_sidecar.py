@@ -1,4 +1,4 @@
-"""Private aggregate-only readiness report for a closed SQLite v3 Guidance sidecar."""
+"""Private aggregate-only readiness report for a closed SQLite v3/v4 Guidance sidecar."""
 import argparse
 from contextlib import closing
 import json
@@ -34,8 +34,8 @@ def audit(sidecar, bliss):
     with closing(read_only(bliss)) as b, closing(read_only(sidecar)) as s:
         b.execute('BEGIN')
         s.execute('BEGIN')
-        if s.execute('PRAGMA user_version').fetchone()[0] != 3:
-            raise ValueError('SQLite v3 required')
+        if s.execute('PRAGMA user_version').fetchone()[0] not in (3, 4):
+            raise ValueError('SQLite v3 or v4 required')
         if s.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
             raise ValueError('SQLite quick_check failed')
         keys = [x[0] for x in b.execute('SELECT File FROM TracksV2 WHERE Ignore IS NOT 1')]
