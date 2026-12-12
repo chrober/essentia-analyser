@@ -62,8 +62,8 @@ by this check. Discovery progress reports directories and audio files observed,
 not a fabricated total. The usual scanner errors apply if a selected source
 disappears later. The complete sorted key list is held in memory.
 
-No absent, excluded or moved track is deleted, retired or relinked based on
-discovery. A temporarily inaccessible NAS directory is not deletion evidence.
+By default no absent, excluded or moved track is deleted, retired or relinked based on
+discovery. Explicit cleanup is described below. A temporarily inaccessible NAS directory is not deletion evidence.
 Changed files at an existing identity retain the existing provenance/retirement
 rules. New path identities are treated as new tracks until explicit hash-based
 reconciliation is implemented. No automatic pruning or mass reanalysis.
@@ -81,3 +81,38 @@ reconciliation with original producing-attempt provenance, and explicit
 retirement policy are separate work. Semantic profile admission and
 improvement-specific reanalysis remain separate from catalogue discovery.
 No native DSP or ONNX model changes are required for filesystem discovery.
+
+
+## Explicit removal of missing files
+
+Add `--remove-missing` to an unrestricted filesystem scan. With
+`--dry-run` it counts candidates without altering the database. Without
+dry-run it removes active feature rows for confirmed missing paths,
+including all model heads and associated state, decoder messages and
+active producing-attempt links. Historical runs, attempts, previously
+retired vectors, model metadata and legacy mood tables remain untouched.
+Removed active vectors themselves are **not archived**; back up the
+database first, particularly if you intend to reuse moved/renamed tracks.
+
+This option is disabled by default and incompatible with --bliss-db,
+--tracks-file, --exclude and --only-track. It applies to the whole
+catalogue independently of --max-new or reanalysis selection. Cleanup
+occurs after full discovery and profile checks, before audio analysis;
+a later scan failure does not undo committed cleanup.
+
+A missing entry must be absent from the full discovered catalogue and
+confirmed missing by filesystem metadata plus readable parent-directory
+enumeration. Existing files, skipped links, nonportable keys and ambiguous
+paths are retained. The selected root must match recorded source-root
+provenance for linked active features, and at least one active exact key
+must overlap discovery and still exist. These conservative checks refuse
+cleanup for unknown/different roots, empty discovery or zero overlap.
+Older unlinked relative keys can be considered within a sidecar with
+matching recorded root and overlap. Directory/read errors or cooperative
+cancellation during cleanup roll back all active deletions. The filesystem
+cannot be made an atomic snapshot; use only with a stable mounted music
+root, one scanner writer and a verified backup. No music files are deleted.
+A dry-run uses the same checks, does not create or migrate a sidecar.
+Summary `missing_cleanup` reports candidate/removed tracks and feature
+rows separately, plus retained unverified paths. The PowerShell launcher
+supports explicit `-RemoveMissing` with its existing -Run/-Resume contract.

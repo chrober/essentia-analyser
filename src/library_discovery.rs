@@ -22,7 +22,7 @@ fn excluded(key: &str, excludes: &[String]) -> bool {
         .is_some_and(|tail| tail.starts_with('/')))
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() { return true; }
     #[cfg(windows)]
     {
