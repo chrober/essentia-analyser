@@ -40,7 +40,7 @@ process-tree lifecycle need Windows/Linux integration testing.
 
 ## Real native/ONNX cancellation and resume gate
 
-Run `scripts/validate_native_cancellation.py` with an independently verified analyser build from this branch, matching native worker/models, a readable source root and a private manifest of 12–64 distinct, known playable tracks (exact source-relative keys). Provide an existing local output directory outside audio/model/binary directories. The harness creates a new unique test directory and sidecar, observes an in-flight parallel analysis via JSONL, requests cooperative stop, reaps the child, then resumes the same bounded cohort. It checks terminal events, SQLite integrity, exact producing-attempt links, complete heads and unchanged feature bytes/attempt IDs for retained tracks. It neither touches an existing scan DB nor modifies source files. A too-fast cohort without observed active work is inconclusive, not a pass. Do not start it alongside a resource-intensive production scan. A timeout does not force-kill native process trees; inspect the reported test PID before reusing the environment.
+Run `scripts/validate_native_cancellation.py` with an independently verified analyser build containing cooperative cancellation, matching native worker/models, a readable source root and a private manifest of 12–64 distinct, known playable tracks (exact source-relative keys). Provide an existing local output directory outside audio/model/binary directories. The harness creates a new unique test directory and sidecar, observes an in-flight parallel analysis via JSONL, requests cooperative stop, reaps the child, then resumes the same bounded cohort. It checks terminal events, SQLite integrity, exact producing-attempt links, complete heads and unchanged feature bytes/attempt IDs for retained tracks. It neither touches an existing scan DB nor modifies source files. A too-fast cohort without observed active work is inconclusive, not a pass. Do not start it alongside a resource-intensive production scan. A timeout does not force-kill native process trees; inspect the reported test PID before reusing the environment.
 
 Example (replace paths with verified local paths):
 
@@ -54,4 +54,4 @@ python scripts/validate_native_cancellation.py `
     --output-root 'C:\Data\Essentia-tests'
 ```
 
-A successful run writes `validation-report.json` in the unique test directory. Keep raw manifests, events, stderr and databases private. No real native/ONNX execution is claimed by this commit; the local run remains a merge gate for this PR.
+A successful run writes `validation-report.json` in the unique test directory. Keep raw manifests, events, stderr and databases private. No real native/ONNX execution is claimed by this commit; the local run remains a production-activation gate; source inclusion does not establish real native lifecycle validation.
