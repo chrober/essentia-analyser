@@ -5,7 +5,6 @@ param(
     [Parameter(Mandatory=$true)][string]$Worker,
     [Parameter(Mandatory=$true)][string]$ModelsDir,
     [string]$BlissDb,
-    [string[]]$Exclude = @(),
     [Parameter(Mandatory=$true)][string]$MusicRoot,
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$Workers = 'auto',
@@ -16,7 +15,8 @@ param(
     [ValidateRange(1,100000)][int]$MaxErrors = 5,
     [ValidateRange(0,1000000)][int]$MaxNew = 0,
     [switch]$Run,
-    [switch]$Resume
+    [switch]$Resume,
+    [string[]]$Exclude = @()
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
