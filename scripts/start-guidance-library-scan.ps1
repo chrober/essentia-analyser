@@ -16,7 +16,8 @@ param(
     [ValidateRange(0,1000000)][int]$MaxNew = 0,
     [switch]$Run,
     [switch]$Resume,
-    [string[]]$Exclude = @()
+    [string[]]$Exclude = @(),
+    [switch]$RemoveMissing
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -32,6 +33,7 @@ $Analyser = ExistingFile $Analyser
 $Worker = ExistingFile $Worker
 $ModelsDir = ExistingDirectory $ModelsDir
 if ($BlissDb) { $BlissDb = ExistingFile $BlissDb }
+if ($RemoveMissing -and ($BlissDb -or $Exclude.Count -gt 0)) { throw 'RemoveMissing requires unrestricted filesystem discovery' }
 if ($BlissDb -and $Exclude.Count -gt 0) { throw 'Exclude is filesystem-only' }
 $MusicRoot = ExistingDirectory $MusicRoot
 if ($Workers -notmatch '^(auto|[1-9][0-9]*)$') { throw 'Workers must be auto or a positive integer' }
@@ -76,6 +78,7 @@ foreach ($flag in @('--bliss-db','--source-root','--models-dir','--essentia-work
     if (-not $helpText.Contains($flag)) { throw "Incompatible analyser: missing $flag" }
 }
 if (-not $BlissDb -and -not $helpText.Contains("--exclude")) { throw "Analyser build does not support filesystem discovery" }
+if ($RemoveMissing -and -not $helpText.Contains("--remove-missing")) { throw "Analyser build does not support missing cleanup" }
 Write-Host "=== VERIFIED LOCAL PREREQUISITES ==="
 Write-Host "Target: $Db"
 if ($BlissDb) { Write-Host "Catalogue: $BlissDb" } else { Write-Host "Catalogue: filesystem ($MusicRoot)" }
@@ -105,6 +108,7 @@ try {
     )
     if ($BlissDb) { $arguments += @('--bliss-db',$BlissDb) }
     foreach ($entry in $Exclude) { $arguments += @('--exclude',$entry) }
+    if ($RemoveMissing) { $arguments += '--remove-missing' }
     if ($MaxNew -gt 0) { $arguments += @('--max-new',"$MaxNew") }
     $stamp = [Guid]::NewGuid().ToString('N')
     $log = Join-Path $OutputDirectory "scan-$stamp.json"

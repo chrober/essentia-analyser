@@ -698,6 +698,8 @@ pub struct ScanSummary {
     priority: Option<crate::parallel::PriorityDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<ScanDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_cleanup: Option<crate::missing_cleanup::CleanupReport>,
 }
 
 
@@ -825,6 +827,7 @@ pub struct ScanOptions<'a> {
     pub bliss_db: Option<&'a Path>,
     pub tracks_file: Option<&'a Path>,
     pub excludes: &'a [String],
+    pub remove_missing: bool,
     pub embedding_dir: Option<&'a Path>,
     pub db: &'a Path,
     pub models_dir: &'a Path,
@@ -885,6 +888,10 @@ fn read_track_manifest(path: &Path) -> Result<Vec<String>> {
 fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Vec<String>> {
     if !options.excludes.is_empty() && (options.bliss_db.is_some() || options.tracks_file.is_some()) {
         bail!("--exclude requires filesystem discovery");
+    }
+    if options.remove_missing && (options.bliss_db.is_some() || options.tracks_file.is_some()
+        || !options.excludes.is_empty() || options.only_track.is_some() || options.library_root.is_some()) {
+        bail!("--remove-missing requires unrestricted filesystem discovery");
     }
     let mut tracks = match (options.bliss_db, options.tracks_file) {
         (Some(db), None) => storage::bliss_files(db)?,
@@ -1111,6 +1118,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "tracks_file": options.tracks_file,
         "catalogue_source": if options.bliss_db.is_some() {"bliss"} else if options.tracks_file.is_some() {"manifest"} else {"filesystem"},
         "discovery_exclusions": options.excludes,
+        "remove_missing": options.remove_missing,
         "source_root": options.source_root,
         "library_root": options.library_root,
         "only_track": options.only_track,
@@ -1350,6 +1358,13 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         check_profile_gate(db,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
         Some(start_history(db, &options, &profiles, progress)?)
     };
+    let missing_cleanup = if options.remove_missing {
+        let root=options.source_root.context("Missing cleanup requires --source-root")?;
+        Some(match conn.as_mut() {
+            Some(db)=>crate::missing_cleanup::reconcile(db,root,&tracks,options.dry_run,progress)?,
+            None=>crate::missing_cleanup::CleanupReport::default(),
+        })
+    } else { None };
     let mut engine = None;
     let mut summary = ScanSummary {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
@@ -1359,7 +1374,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
-        priority: None, diagnostics: None,
+        priority: None, diagnostics: None, missing_cleanup,
     };
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
@@ -1602,6 +1617,10 @@ fn scan_parallel(
     let mut conn = storage::open_scan_db(options.db)?;
     check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
     let run_id = start_history(&conn,&options,&profiles,progress)?;
+    let missing_cleanup=if options.remove_missing {
+        Some(crate::missing_cleanup::reconcile(&mut conn,
+            options.source_root.context("Missing cleanup requires --source-root")?,&tracks,false,progress)?)
+    } else { None };
     // Scan capacity is fixed at startup, independent of the number of
     // remaining songs or temporarily idle workers.
     let pool_size = options.workers.min(tracks.len()).max(1);
@@ -1623,7 +1642,7 @@ fn scan_parallel(
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
-        priority: None, diagnostics: None,
+        priority: None, diagnostics: None, missing_cleanup,
     };
 
     progress.event_phase("analysing");
@@ -1815,7 +1834,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "Artist/one.flac\nArtist/missing.flac\n").unwrap();
         let mut options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[],
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre",
@@ -1858,7 +1877,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "linked.wav\n").unwrap();
         let options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[],
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[], remove_missing:false,
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre", source_root: Some(music.as_path()),
@@ -1997,7 +2016,7 @@ mod tests {
             missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
             limit_reached:false,cancelled:false,elapsed_seconds:0.0,
             model_sessions_initialized:true,experimental_results:true,
-            priority:None,diagnostics:None,
+            priority:None,diagnostics:None,missing_cleanup:None,
         };
         let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
         for track in ["one.flac","two.flac"]{
@@ -2156,7 +2175,7 @@ mod tests {
             c.model_key=p.model_key.clone();
         }
         let options=ScanOptions{
-            bliss_db:None,tracks_file:None,excludes:&[],embedding_dir:None,db:&db,
+            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,embedding_dir:None,db:&db,
             models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
             source_root:None,library_root:None,only_track:None,reanalyse:None,
             allow_profile_migration:false,requested_priority:None,max_new:None,

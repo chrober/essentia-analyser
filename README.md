@@ -80,4 +80,4 @@ Experimental native PCM streaming: `--native-pcm-streaming` selects the validate
 
 ### Standalone music folder discovery
 
-`scan-features --source-root <music-directory> --db <features.db>` discovers audio recursively when neither `--bliss-db` nor `--tracks-file` is specified. Bliss and explicit manifests remain supported. See [filesystem discovery](docs/filesystem-library-discovery.md). Existing relative keys and profile checks remain unchanged. No absent tracks are deleted or automatically relinked.
+`scan-features --source-root <music-directory> --db <features.db>` discovers audio recursively when neither `--bliss-db` nor `--tracks-file` is specified. Bliss and explicit manifests remain supported. See [filesystem discovery](docs/filesystem-library-discovery.md). Existing relative keys and profile checks remain unchanged. No absent tracks are deleted by default or automatically relinked. Explicit `--remove-missing` enables confirmed missing-path cleanup; combine with `--dry-run` to preview.
