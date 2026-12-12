@@ -57,3 +57,5 @@ The previous `.github/workflows` are **not automatically enabled** here. The new
 Opt-in reanalysis and analysis-attempt provenance: see [analysis provenance and reanalysis](docs/analysis-provenance-reanalysis.md). An analyser/profile update is not permission to automatically replace existing results.
 
 Scan reporting: `scan-features --progress detailed|status|quiet` selects console presentation without changing persisted diagnostics or feature identity. See [scan progress modes](docs/scan-progress.md).
+
+Read-only diagnostic taxonomy: `diagnostic-report --db features.db --json` summarizes existing warnings and failed attempts using stable codes. See [diagnostic inventory](docs/diagnostic-inventory.md).

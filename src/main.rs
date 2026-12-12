@@ -7,6 +7,7 @@ mod batch;
 mod features;
 mod scan_history;
 mod scan_progress;
+mod diagnostic_inventory;
 mod song_embedding;
 mod essentia_worker;
 mod feature_lookup;
@@ -204,6 +205,16 @@ enum Action {
         /// Explicitly expose unvalidated experimental predictions in Lab tests.
         #[arg(long)]
         include_experimental: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only diagnostic inventory from existing feature/attempt records.
+    DiagnosticReport {
+        #[arg(long)]
+        db: PathBuf,
+        /// Include distinct exact track keys per diagnostic code.
+        #[arg(long)]
+        include_tracks: bool,
         #[arg(long)]
         json: bool,
     },
@@ -541,6 +552,33 @@ fn main() -> Result<()> {
                     println!("{}", track.track_file);
                     for (id, head) in &track.models {
                         println!("  {id}: {}", head.status);
+                    }
+                }
+            }
+        }
+        Action::DiagnosticReport { db, include_tracks, json } => {
+            let report = diagnostic_inventory::inspect(&db, include_tracks)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Diagnostic taxonomy v{}", report.taxonomy_version);
+                println!("Current features: {} tracks / {} heads; warned: {}; unknown diagnostics: {}",
+                    report.current_feature_tracks, report.current_feature_heads,
+                    report.current_warned_tracks, report.current_unknown_diagnostic_tracks);
+                println!("Attempt history: {} ({} completed, {} failed)",
+                    if report.attempt_history_available { "available" } else { "unavailable" },
+                    report.completed_attempts, report.failed_attempts);
+                for (section, buckets) in [
+                    ("Current feature observations", &report.current_feature_codes),
+                    ("Historical failed attempts", &report.failed_attempt_codes),
+                    ("Legacy rejection observations (may overlap history)", &report.legacy_rejection_codes),
+                ] {
+                    println!("{section}:");
+                    for (code,bucket) in buckets {
+                        println!("  {code}: {} distinct tracks, {} observations",bucket.tracks,bucket.observations);
+                        if let Some(keys) = &bucket.track_keys {
+                            for key in keys { println!("    {}", key.escape_debug()); }
+                        }
                     }
                 }
             }
