@@ -119,7 +119,7 @@ pub fn extract(source: &Path, original_decoder_error: String) -> Result<Option<R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
     pub(crate) fn fixture() -> Vec<u8> {
