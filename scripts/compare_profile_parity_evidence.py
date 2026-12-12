@@ -172,7 +172,13 @@ def extract(path):
     return dict(sha256=before, identity=identity, profiles=profiles, tracks=tracks)
 
 
-def compare(baseline, candidate):
+def compare(baseline, candidate, manifest):
+    manifest=manifest.resolve(strict=True)
+    require(manifest.is_file() and manifest.stat().st_size<=4*1024*1024, 'Invalid manifest')
+    raw=manifest.read_bytes()
+    expected=raw.decode('utf-8-sig').splitlines()
+    require(0<len(expected)<=MAX_TRACKS and len(expected)==len(set(expected))
+            and all(t and t==t.strip() for t in expected), 'Invalid exact-key cohort manifest')
     baseline, candidate = closed_db(baseline), closed_db(candidate)
     require(not baseline.samefile(candidate), 'Two independent cohort DBs required')
     left,right=extract(baseline),extract(candidate)
@@ -188,7 +194,8 @@ def compare(baseline, candidate):
             return {k:v for k,v in profile.items() if k not in ('hashes','preprocessing')} | {
                 'model_content_hashes':{k:v for k,v in profile['hashes'].items() if k not in NATIVE_HASHES}}
         require(invariant(m)==invariant(n), 'Changed model content/labels/aggregation: '+head)
-    require(set(left['tracks'])==set(right['tracks']), 'Cohort keys differ')
+    require(set(left['tracks'])==set(right['tracks'])==set(expected),
+            'Cohort differs from independently specified manifest')
     counts={'clean':0,'warned':0,'long':0}
     differences={head:{'compared_values':0,'different_values':0,'different_vectors':0,'max_abs_error':0.0}
                  for head in HEADS}
@@ -215,6 +222,7 @@ def compare(baseline, candidate):
     return dict(schema='essentia-exact-parity-evidence-v1',
                 status='EXACT_ON_COHORT' if equal else 'DIFFERENT_ON_COHORT',
                 baseline=provenance(left),candidate=provenance(right),
+                manifest_sha256=hashlib.sha256(raw).hexdigest(),
                 paired_tracks=len(left['tracks']),coverage=counts,heads=differences,
                 admission_granted=False,source_audio_rehashed=False,
                 note='Only stored, linked evidence for two closed successful cohorts. No general equivalence, recovery admission, consumer acceptance or source freshness claim.')
@@ -224,7 +232,8 @@ if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline',type=Path,required=True)
     parser.add_argument('--candidate',type=Path,required=True)
+    parser.add_argument('--manifest',type=Path,required=True,help='Exact planned track keys, one per line')
     args=parser.parse_args()
-    report=compare(args.baseline,args.candidate)
+    report=compare(args.baseline,args.candidate,args.manifest)
     print(json.dumps(report,indent=2,ensure_ascii=False))
     raise SystemExit(0 if report['status']=='EXACT_ON_COHORT' else 1)
