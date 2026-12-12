@@ -293,10 +293,10 @@ impl FeatureEngine {
         }
         let frontend = match backend {
             BackendChoice::Rust => None,
-            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, .. } =>
+            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, patch_streaming, .. } =>
                 Some(EssentiaWorker::with_timeout(
                     executable.clone(), std::time::Duration::from_secs(*timeout_seconds),
-                ).with_decoder_policy(*decoder_policy)),
+                ).with_decoder_policy(*decoder_policy).with_patch_streaming(*patch_streaming)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
@@ -319,30 +319,20 @@ impl FeatureEngine {
             bail!("Audio file does not exist: {}", path.display());
         }
         let started = Instant::now();
-        let (patches, decode_seconds, features_seconds, decoder_diagnostics) = match self.frontend.as_mut() {
-            Some(worker) => {
-                let native = worker.analyze(path, max_patches)?;
-                (native.patches, native.decode_seconds, native.features_seconds, native.decoder_diagnostics)
-            }
-            None => {
-                let at = Instant::now();
-                let audio = ffmpeg_pcm_mono_16k(path)?;
-                let decode_seconds = at.elapsed().as_secs_f64();
-                let at = Instant::now();
-                let mel = preprocess::mel_spectrogram(&audio)?;
-                let patches = preprocess::patches(&mel, max_patches)?;
-                (patches, decode_seconds, at.elapsed().as_secs_f64(), None)
-            }
-        };
-        let count = patches.len();
         let mut embedding_sums = self.embedding_enabled
             .then(|| vec![0.0_f64; crate::song_embedding::DIMENSIONS]);
         let mut sums: Vec<Vec<f64>> = self.heads.iter()
             .map(|(profile, _)| vec![0.0; profile.labels.len()]).collect();
-        let at = Instant::now();
-        for patch in &patches {
+        let mut count=0usize;
+        let mut inference_seconds=0.0;
+        // The same inference and accumulation path for both protocols and
+        // Rust preprocessing, preserving patch order and f64 summation.
+        let encoder=&mut self.encoder;
+        let heads=&mut self.heads;
+        let mut infer = |patch:Vec<f32>| -> Result<()> {
+            let at=Instant::now();
             let input = TensorRef::from_array_view(([1usize, 128usize, 96usize], patch.as_slice()))?;
-            let outputs = self.encoder.run(ort::inputs![input])?;
+            let outputs = encoder.run(ort::inputs![input])?;
             let mut vector = None;
             for output in outputs.values() {
                 let (_, tensor) = output.try_extract_tensor::<f32>()?;
@@ -355,14 +345,40 @@ impl FeatureEngine {
             if let Some(ref mut embedding_sums) = embedding_sums {
                 crate::song_embedding::add_patch(embedding_sums, &vector)?;
             }
-            for (i, (profile, session)) in self.heads.iter_mut().enumerate() {
+            for (i, (profile, session)) in heads.iter_mut().enumerate() {
                 let scores = classify(session, &vector, profile.labels.len(), profile.descriptor.output_type)?;
                 for (sum, value) in sums[i].iter_mut().zip(scores) {
                     *sum += f64::from(value);
                 }
             }
-        }
-        let inference_seconds = at.elapsed().as_secs_f64();
+            count+=1;
+            inference_seconds+=at.elapsed().as_secs_f64();
+            Ok(())
+        };
+        let (decode_seconds,features_seconds,decoder_diagnostics)=match self.frontend.as_mut() {
+            Some(worker) if worker.patch_streaming() => {
+                let native=worker.analyze_stream(path,max_patches,&mut infer)?;
+                (native.decode_seconds,native.features_seconds,Some(native.decoder_diagnostics))
+            }
+            Some(worker) => {
+                let native=worker.analyze(path,max_patches)?;
+                for patch in native.patches { infer(patch)?; }
+                (native.decode_seconds,native.features_seconds,native.decoder_diagnostics)
+            }
+            None => {
+                let at=Instant::now();
+                let audio=ffmpeg_pcm_mono_16k(path)?;
+                let decode_seconds=at.elapsed().as_secs_f64();
+                let at=Instant::now();
+                let mel=preprocess::mel_spectrogram(&audio)?;
+                let patches=preprocess::patches(&mel,max_patches)?;
+                let features_seconds=at.elapsed().as_secs_f64();
+                for patch in patches { infer(patch)?; }
+                (decode_seconds,features_seconds,None)
+            }
+        };
+        drop(infer);
+        if count==0 { bail!("No complete EffNet patches"); }
         let model_load_seconds = if self.counted_load { 0.0 } else { self.load_secs };
         self.counted_load = true;
         let mut classifications = BTreeMap::new();
@@ -1024,7 +1040,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
     let identities=profile_identities(profiles,options.backend.preprocessing())?;
     let recipe=crate::profile_identity::recipe(&identities,
         profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
-        options.threads,vec![])?;
+        options.threads,if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })?;
     let settings = serde_json::json!({
         "analysis_recipe": recipe,
         "profile_identities": identities,
@@ -1958,7 +1974,7 @@ mod tests {
         let mut report = fake_report();
         report.preprocessing_version = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept),
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept), patch_streaming: false,
         }.preprocessing();
         for c in report.classifications.values_mut() {
             let labels: Vec<_> = c.scores.keys().cloned().collect();
@@ -2210,7 +2226,7 @@ mod tests {
         let mk_backend = |fingerprint: &str| BackendChoice::Essentia {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: fingerprint.repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None, patch_streaming: false,
         };
         let mut first = vec![original.clone()];
         let mut second = vec![original];
@@ -2224,7 +2240,7 @@ mod tests {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: "c".repeat(64),
             deployment_sha256: Some("d".repeat(64)),
-            timeout_seconds: 900, decoder_policy: None,
+            timeout_seconds: 900, decoder_policy: None, patch_streaming: false,
         };
         retarget_profiles(&mut with_dependencies, &installed).unwrap();
         assert_eq!(
@@ -2248,7 +2264,7 @@ mod tests {
         let old_keys: Vec<_> = report.classifications.values().map(|r| r.model_key.clone()).collect();
         let backend = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject),
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject), patch_streaming: false,
         };
         report.preprocessing_version = backend.preprocessing();
         let profiles: Vec<_> = report.classifications.iter_mut().map(|(id, classifier)| {
