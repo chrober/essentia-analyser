@@ -10,6 +10,9 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include "patch_stream_ring.h"
+#include <array>
+#include <limits>
 #ifdef ESSENTIA_PE_FIXTURE_DEP
 extern "C" __declspec(dllimport) int bliss_fixture_dependency();
 #endif
@@ -35,7 +38,69 @@ static void header(std::uint8_t status, std::uint32_t count) {
     write_u64(1000000);
     write_u64(2000000);
 }
-int main() {
+// No actual audio or upstream Essentia: verify ring chronology against
+// direct indexing across wrap, full-tail, explicit-cap and long-count cases.
+static int test_ring() {
+    using namespace essentia_patch_stream;
+    for (std::size_t n : {std::size_t(127),std::size_t(128),std::size_t(189),std::size_t(190),std::size_t(751),std::size_t(127300)}) {
+        for (std::uint32_t cap : {0u,1u,3u}) {
+            Ring ring(cap);
+            std::size_t emitted=0;
+            for (std::size_t i=0;i<n;++i) {
+                std::array<float,bands> row{};
+                for (std::size_t b=0;b<bands;++b) row[b]=float(i*bands+b);
+                ring.push(row,[&](const auto& data,std::size_t head) {
+                    for (std::size_t j=0;j<frames;++j)
+                        for (std::size_t b=0;b<bands;++b)
+                            if (data[(head+j)%frames][b] != float((emitted*hop+j)*bands+b))
+                                throw std::runtime_error("ring order mismatch");
+                    ++emitted;
+                });
+            }
+            auto expected=n<frames?0:1+(n-frames)/hop;
+            if (cap && expected>cap) expected=cap;
+            if (ring.count()!=expected || emitted!=expected) return 20;
+        }
+    }
+    Ring capped(1);
+    std::array<float,bands> row{};
+    for (std::size_t i=0;i<frames;++i) capped.push(row,[](const auto&,auto){});
+    row[0]=std::numeric_limits<float>::quiet_NaN();
+    try { capped.push(row,[](const auto&,auto){}); }
+    catch (const std::runtime_error&) { return 0; }
+    return 21;
+}
+static void streaming_reply(const std::string& path,std::uint32_t cap) {
+    std::uint32_t count=path.find("long")!=std::string::npos?2051u:3u;
+    if (cap && count>cap) count=cap;
+    std::array<char,128*96*4> payload{};
+    for (std::size_t i=0;i<128*96;++i) {
+        const float value=0.25f;
+        std::uint32_t bits=0; std::memcpy(&bits,&value,4);
+        for (unsigned j=0;j<4;++j) payload[i*4+j]=char(bits>>(8*j));
+    }
+    for (std::uint32_t i=0;i<count;++i) {
+        std::cout.write("PAT2",4);
+        std::cout.write(payload.data(),std::streamsize(payload.size()));
+        std::cout.flush();
+        if (!std::cout) return;
+        if (path.find("late-error")!=std::string::npos) {
+            const std::string msg="synthetic late failure";
+            std::cout.write("ERR2",4); write_u32(std::uint32_t(msg.size()));
+            std::cout.write(msg.data(),msg.size()); std::cout.flush(); return;
+        }
+        if (path.find("hang")!=std::string::npos) {
+            std::this_thread::sleep_for(std::chrono::seconds(5)); return;
+        }
+    }
+    if (path.find("missing-terminal")!=std::string::npos) return;
+    std::cout.write("END2",4);
+    write_u32(path.find("bad-count")!=std::string::npos?count+1:count);
+    write_u64(1000000); write_u64(2000000);
+    if (path.find("trailing")!=std::string::npos) std::cout.put('X');
+    std::cout.flush();
+}
+int main(int argc,char** argv) {
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1 ||
         _setmode(_fileno(stdout), _O_BINARY) == -1) return 12;
@@ -45,19 +110,25 @@ int main() {
     // linked and executed. The mock worker is NEVER an Essentia binary.
     if (bliss_fixture_dependency() != 0x1234) return 11;
 #endif
-    std::cout.write("EFW1", 4);
+    if (argc==2 && std::string(argv[1])=="--test-patch-ring") return test_ring();
+    const bool streaming=argc==2 && std::string(argv[1])=="--stream-patches";
+    if (argc!=1 && !streaming) return 22;
+    std::cout.write(streaming ? "EFW2" : "EFW1", 4);
     std::cout.flush();
     while (true) {
         char magic[4];
         std::cin.read(magic, 4);
         if (std::cin.gcount() == 0 && std::cin.eof()) return 0;
-        if (!std::cin || std::memcmp(magic, "REQ1", 4)) return 2;
+        if (!std::cin || std::memcmp(magic, streaming ? "REQ2" : "REQ1", 4)) return 2;
         std::uint32_t len = 0, cap = 0;
-        if (!read_u32(len) || !read_u32(cap) || len == 0 || len > 16384 || cap > 2048)
+        if (!read_u32(len) || !read_u32(cap) || len == 0 || len > 16384 || cap > (streaming ? essentia_patch_stream::max_patches : 2048u))
             return 3;
         std::string path(len, '\0');
         if (!std::cin.read(path.data(), len)) return 4;
-        if (path.find("fail") != std::string::npos) {
+        if (streaming) {
+            streaming_reply(path,cap);
+            if (path.find("crash")!=std::string::npos) return 9;
+        } else if (path.find("fail") != std::string::npos) {
             const std::string message = "test worker failure";
             header(1, std::uint32_t(message.size()));
             std::cout.write(message.data(), message.size());
