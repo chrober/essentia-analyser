@@ -1,6 +1,6 @@
 # Analysis identity contract v1
 
-The exact v3 model_key remains the storage/reader compatibility gate. This
+The exact model_key (unchanged in schema v4) remains the storage/reader compatibility gate. This
 milestone does not change a single key, model row, feature vector or schema.
 An analyser-only change (progress, diagnostics, scheduling) already preserves
 the key when the actual native worker, deployment and preprocessing remain
@@ -28,7 +28,7 @@ stored metadata, and does not open audio, start inference or write SQLite.
 Relationships are exact_match, same_family_unreviewed, different_family or
 invalid_stored_identity. An unreviewed same-family result is NOT permission
 to mix profiles. The ordinary scan gate and explicit migration consent
-remain unchanged. No trusted cross-build equivalence is declared yet.
+remain unchanged. No runtime cross-build equivalence is declared yet. The [review contract](semantic-compatibility-admission.md) is available for explicit evidence-backed decisions.
 
 Future compatible worker updates require reviewed evidence for exact old/new
 keys and recipe revisions, representative ordinary/warned/recovered audio,

@@ -64,6 +64,8 @@ Structured progress: `scan-features --progress-events new-run.jsonl` writes inde
 
 Read-only profile comparison: `profile-report --db features.db` with the intended model/backend arguments. New runs record recipe and semantic-family identities separately from exact model keys. See [profile identity contract](docs/profile-identity-contract.md).
 
+Semantic compatibility admission review: [explicit, directional profile review contract](docs/semantic-compatibility-admission.md). The private `scripts/review_profile_admission.py` tool recomputes exact paired evidence and independently hashes cohort audio before preparing or verifying a review. No runtime admission or production profile bypass is enabled.
+
 Plan future recovery cohorts without decoding: `improvement-report --db features.db --include-tracks`. All v1 rules are planned, not installed. See [improvement planning](docs/improvement-selection.md).
 
 Cooperative stopping: add `--cancel-file <fresh-private-path>` and create that marker to request a safe stop. See [scan cancellation](docs/scan-cancellation.md).
