@@ -2106,6 +2106,57 @@ mod tests {
     }
 
     #[test]
+    fn pcm_streaming_persists_exact_recipe_and_requires_producing_attempt() {
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy};
+        let db=history_fixture_db();
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let mut report=fake_report();
+        let base=BackendChoice::Essentia { executable:PathBuf::new(),worker_sha256:"d".repeat(64),
+            deployment_sha256:None,timeout_seconds:900,decoder_policy:None,
+            container_recovery:false,patch_streaming:false,pcm_streaming:false }
+            .with_decoder_policy(Some("accept")).unwrap();
+        let backend=base.clone().with_pcm_streaming(true).unwrap();
+        let mut profiles=test_profiles(&report);
+        retarget_profiles(&mut profiles,&backend).unwrap();
+        report.preprocessing_version=backend.preprocessing();
+        report.patches_analyzed=2051;
+        report.decoder_diagnostics=Some(DecoderDiagnostics::new(DecoderPolicy::Accept));
+        for p in &profiles {
+            let c=report.classifications.get_mut(&p.descriptor.id).unwrap();
+            c.models_sha256=p.hashes.clone();
+            c.model_key=p.model_key.clone();
+        }
+        let options=ScanOptions{
+            bliss_db:None,tracks_file:None,embedding_dir:None,db:&db,
+            models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
+            source_root:None,library_root:None,only_track:None,reanalyse:None,
+            allow_profile_migration:false,requested_priority:None,max_new:None,
+            max_errors:1,threads:1,workers:1,dry_run:false,backend,
+        };
+        let progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        let run=start_history(&conn,&options,&profiles,&progress).unwrap();
+        let state=(100,42);
+        assert!(persist_into(&mut conn,"long.wav",&report,Some(state)).is_err());
+        persist_with_history(&mut conn,"long.wav",&report,Some(state),Some(run)).unwrap();
+        let (settings,keys):(String,String)=conn.query_row(
+            "SELECT settings_json,model_keys_json FROM analysis_runs WHERE run_id=?1",
+            [run],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let settings:serde_json::Value=serde_json::from_str(&settings).unwrap();
+        let keys:serde_json::Value=serde_json::from_str(&keys).unwrap();
+        assert_eq!(settings["analysis_recipe"]["enabled_improvements"],serde_json::json!(["native-pcm-streaming-v1"]));
+        assert_eq!(settings["analysis_recipe"]["exact_model_keys"],keys);
+        assert_eq!(settings["decoder_warning_policy"],"accept");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE patches_analyzed=2051",[],|r|r.get::<_,usize>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links",[],|r|r.get::<_,usize>(0)).unwrap(),2);
+        assert_eq!(incremental_decision(&conn,"long.wav",&profiles,state,None,report.preprocessing_version).unwrap(),IncrementalDecision::Current);
+        let mut old=test_profiles(&fake_report());
+        retarget_profiles(&mut old,&base.with_patch_streaming(true).unwrap()).unwrap();
+        assert!(check_profile_gate(&conn,&old,None,false,false).is_err());
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
     fn recovered_features_keep_original_identity_and_durable_attempt_evidence() {
         use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy,RECOVERY_PREPROCESSING};
         let db = history_fixture_db();
