@@ -97,6 +97,8 @@ class Tests(unittest.TestCase):
         self.old=self.root/'old.db'
         self.new=self.root/'new.db'
         fixture(self.old)
+        self.manifest=self.root/'tracks.txt'
+        self.manifest.write_text('clean.mp3\nwarned.mp3\n',encoding='utf-8')
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -104,7 +106,7 @@ class Tests(unittest.TestCase):
     def test_exact_and_no_admission(self):
         fixture(self.new,True)
         before=(self.old.read_bytes(),self.new.read_bytes())
-        report=compare(self.old,self.new)
+        report=compare(self.old,self.new,self.manifest)
         self.assertEqual(report['status'],'EXACT_ON_COHORT')
         self.assertEqual(report['coverage'],{'clean':1,'warned':1,'long':1})
         self.assertEqual(report['heads']['genre']['compared_values'],174)
@@ -116,7 +118,7 @@ class Tests(unittest.TestCase):
 
     def test_score_drift(self):
         fixture(self.new,True,'score')
-        report=compare(self.old,self.new)
+        report=compare(self.old,self.new,self.manifest)
         self.assertEqual(report['status'],'DIFFERENT_ON_COHORT')
         self.assertEqual(report['heads']['genre']['different_values'],1)
         self.assertEqual(report['heads']['genre']['max_abs_error'],0.25)
@@ -128,17 +130,23 @@ class Tests(unittest.TestCase):
                 self.new.unlink(missing_ok=True)
                 fixture(self.new,True,drift)
                 with self.assertRaises(ValueError):
-                    compare(self.old,self.new)
+                    compare(self.old,self.new,self.manifest)
+
+    def test_both_omit_expected_track(self):
+        fixture(self.new,True)
+        self.manifest.write_text('clean.mp3\nwarned.mp3\nmissing.mp3\n',encoding='utf-8')
+        with self.assertRaises(ValueError):
+            compare(self.old,self.new,self.manifest)
 
     def test_same_file(self):
         with self.assertRaises(ValueError):
-            compare(self.old,self.old)
+            compare(self.old,self.old,self.manifest)
 
     def test_companion_rejected(self):
         fixture(self.new,True)
         Path(str(self.new)+'-wal').touch()
         with self.assertRaises(ValueError):
-            compare(self.old,self.new)
+            compare(self.old,self.new,self.manifest)
 
 
 if __name__=='__main__':
