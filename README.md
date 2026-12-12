@@ -65,3 +65,9 @@ Structured progress: `scan-features --progress-events new-run.jsonl` writes inde
 Read-only profile comparison: `profile-report --db features.db` with the intended model/backend arguments. New runs record recipe and semantic-family identities separately from exact model keys. See [profile identity contract](docs/profile-identity-contract.md).
 
 Plan future recovery cohorts without decoding: `improvement-report --db features.db --include-tracks`. All v1 rules are planned, not installed. See [improvement planning](docs/improvement-selection.md).
+
+Cooperative stopping: add `--cancel-file <fresh-private-path>` and create that marker to request a safe stop. See [scan cancellation](docs/scan-cancellation.md).
+
+Experimental opt-in container recovery: add `--container-recovery` with the native backend and explicit `--decoder-warning-policy accept`. Use a separate test sidecar; exact profile identity changes only when enabled. See [container recovery v1](docs/container-recovery-v1.md) for admission, provenance and validation limits.
+
+Experimental opt-in native patch streaming: add `--native-patch-streaming` with an EFW2-capable native worker and an explicit decoder warning policy. Do not combine with `--container-recovery`. See [native patch streaming v1](docs/native-patch-streaming-v1.md) for validation and activation limits.

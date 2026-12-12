@@ -293,10 +293,10 @@ impl FeatureEngine {
         }
         let frontend = match backend {
             BackendChoice::Rust => None,
-            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, patch_streaming, .. } =>
+            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, container_recovery, patch_streaming, .. } =>
                 Some(EssentiaWorker::with_timeout(
                     executable.clone(), std::time::Duration::from_secs(*timeout_seconds),
-                ).with_decoder_policy(*decoder_policy).with_patch_streaming(*patch_streaming)),
+                ).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery).with_patch_streaming(*patch_streaming)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
@@ -508,6 +508,13 @@ fn persist_with_history(
             (policy != crate::essentia_worker::DecoderPolicy::Reject || d.warning_count == 0) => (),
         _ => bail!("Missing, inconsistent or rejected decoder diagnostics in feature report"),
     }
+    if report.preprocessing_version == crate::essentia_worker::RECOVERY_PREPROCESSING && run_id.is_none() {
+        bail!("Recovery-profile persistence requires producing-attempt provenance");
+    }
+    if report.decoder_diagnostics.as_ref().is_some_and(|d| d.recovery.is_some()) &&
+        report.preprocessing_version != crate::essentia_worker::RECOVERY_PREPROCESSING {
+        bail!("Recovery evidence requires the exact recovery profile");
+    }
     let tx = conn.transaction()?;
     let attempt = run_id.map(|run_id| crate::scan_history::record(
         &tx, run_id, track_key, state, "success",
@@ -683,6 +690,7 @@ pub struct ScanSummary {
     decoder_rejected: usize,
     decoder_warned_accepted: usize,
     limit_reached: bool,
+    cancelled: bool,
     elapsed_seconds: f64,
     model_sessions_initialized: bool,
     experimental_results: bool,
@@ -889,6 +897,7 @@ fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Re
             progress.event_phase("validating_manifest");
             progress.phase(format_args!("MANIFEST: validating {} source paths", tracks.len()));
             for (index, track) in tracks.iter().enumerate() {
+                progress.check_cancel()?;
                 progress.update(format_args!("MANIFEST: {}/{} paths checked", index, tracks.len()), false, true);
                 progress.event_manifest(index,tracks.len(),false);
                 let path = crate::batch::source_path(track, None, Some(root))?;
@@ -1042,7 +1051,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
     let identities=profile_identities(profiles,options.backend.preprocessing())?;
     let recipe=crate::profile_identity::recipe(&identities,
         profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
-        options.threads,if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })?;
+        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })?;
     let settings = serde_json::json!({
         "analysis_recipe": recipe,
         "profile_identities": identities,
@@ -1065,6 +1074,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "threads": options.threads,
         "requested_priority": options.requested_priority,
         "console_progress": progress.mode().name(),
+        "cooperative_cancel_enabled":progress.has_cancel(),
         "max_new": options.max_new,
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
@@ -1238,7 +1248,7 @@ fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Inst
         selection_skipped: summary.selection_skipped, warned: summary.decoder_warned_accepted,
         failed: summary.failures, missing: summary.missing_files,
         decoder_rejected: summary.decoder_rejected, workers: summary.workers,
-        limit_reached: summary.limit_reached,
+        limit_reached: summary.limit_reached, cancelled:summary.cancelled,
     };
     progress.event_counters(counts,force);
     if !progress.status_mode() { return; }
@@ -1258,6 +1268,7 @@ fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Inst
 
 pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
     let started = Instant::now();
+    progress.check_cancel()?;
     if options.threads == 0 || options.max_new == Some(0) || options.max_errors == 0 {
         bail!("--threads, --max-new and --max-errors must be positive");
     }
@@ -1283,9 +1294,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
         check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)?;
     }
+    progress.check_cancel()?;
     progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
     let tracks = selected_tracks(&options, progress)?;
+    progress.check_cancel()?;
     progress.phase(format_args!("SCAN: {} selected tracks; {}",
         tracks.len(), if options.dry_run { "read-only preview" } else { "incremental scan" }));
     let cpu_cap = crate::parallel::available_worker_capacity();
@@ -1314,7 +1327,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         workers: if options.dry_run { 0 } else { 1 },
         bliss_tracks: tracks.len(),
         checked: 0, up_to_date: 0, retained_failed: 0, retained_unverified: 0, selection_skipped: 0, pending: 0, analyzed: 0,
-        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
+        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None,
@@ -1322,6 +1335,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
     for track in tracks {
+        if progress.poll_cancel(){summary.cancelled=true;break;}
         // Bound attempted songs, not just successful writes. A broken ONNX
         // configuration cannot silently traverse the entire source library.
         if options.max_new.is_some_and(|max| summary.pending >= max) {
@@ -1370,6 +1384,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             )).transpose()?.unwrap_or(IncrementalDecision::Analyze);
             if count_retained(&mut summary, decision) { continue; }
         }
+        if progress.poll_cancel(){summary.cancelled=true;break;}
         summary.pending += 1;
         if options.dry_run {
             if let Some(mode) = options.reanalyse {
@@ -1414,7 +1429,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         });
         match outcome {
             Ok(diagnostics) => {
-                if let Some(d) = diagnostics.filter(|d| d.stderr_lines > 0) {
+                if let Some(d) = diagnostics.filter(|d| d.stderr_lines > 0 || d.recovery.is_some()) {
                     if d.warning_count > 0 {
                         summary.decoder_warned_accepted += 1;
                         if progress.detailed() {
@@ -1476,11 +1491,13 @@ fn save_completion(
     progress: &mut ScanProgress,
     started: Instant,
 ) -> Result<()> {
-    let (job, result) = if progress.status_mode() || progress.has_events() {
+    if progress.poll_cancel(){summary.cancelled=true;}
+    let (job, result) = if progress.status_mode() || progress.has_events() || progress.has_cancel() {
         loop {
             match rx.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(value) => break value,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if progress.poll_cancel(){summary.cancelled=true;}
                     scan_status(progress, summary, started, false, false);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1500,7 +1517,7 @@ fn save_completion(
         {
             Ok(()) => {
                 diagnostics.add(&report);
-                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0) {
+                if let Some(d) = report.decoder_diagnostics.as_ref().filter(|d| d.stderr_lines > 0 || d.recovery.is_some()) {
                     if d.warning_count > 0 {
                         summary.decoder_warned_accepted += 1;
                         if progress.detailed() {
@@ -1538,6 +1555,7 @@ fn save_completion(
     if let Some(load) = monitor.sample() {
         diagnostics.sample(load);
     }
+    if progress.poll_cancel(){summary.cancelled=true;}
     scan_status(progress, summary, started, false, false);
     Ok(())
 }
@@ -1575,7 +1593,7 @@ fn scan_parallel(
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
         workers: pool_size, bliss_tracks: tracks.len(),
         checked: 0, up_to_date: 0, retained_failed: 0, retained_unverified: 0, selection_skipped: 0, pending: 0, analyzed: 0,
-        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false,
+        missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None,
@@ -1591,6 +1609,9 @@ fn scan_parallel(
     let active_analyses = Arc::new(AtomicUsize::new(0));
     let peak_active_analyses = Arc::new(AtomicUsize::new(0));
     let aborted = std::thread::scope(|scope| -> Result<bool> {
+        // Own the sender inside the scope body. On an early error, drop it
+        // before scoped-thread joining; idle workers must not wait forever.
+        let task_tx=task_tx;
         for _ in 0..pool_size {
             let rx = Arc::clone(&task_rx);
             let tx = result_tx.clone();
@@ -1643,6 +1664,7 @@ fn scan_parallel(
         let mut in_flight = 0usize;
         let mut stopped_for_errors = false;
         for track in tracks {
+            if progress.poll_cancel(){summary.cancelled=true;break;}
             // max-new counts attempted tracks, not only successful writes.
             if options.max_new.is_some_and(|max| summary.pending >= max) {
                 summary.limit_reached = true;
@@ -1694,6 +1716,7 @@ fn scan_parallel(
                     progress, started,
                 )?;
                 in_flight -= 1;
+                if progress.poll_cancel(){summary.cancelled=true;break;}
                 if summary.failures > failures_before {
                     // Stop dispatching new songs on the first inference or
                     // storage failure. Drain existing work to avoid starting
@@ -1712,7 +1735,8 @@ fn scan_parallel(
                     break;
                 }
             }
-            if stopped_for_errors {
+            if progress.poll_cancel(){summary.cancelled=true;}
+            if stopped_for_errors || summary.cancelled {
                 break;
             }
             task_tx.send(FeatureJob { track, path, state })
@@ -1739,7 +1763,7 @@ fn scan_parallel(
     summary.diagnostics = Some(diagnostics);
     scan_status(progress, &summary, started, false, true);
     progress.finish();
-    if aborted {
+    if aborted && !summary.cancelled {
         bail!(
             "Feature scan stopped after {} errors (limit {}). Analyzed={}, attempted={}",
             summary.failures + summary.missing_files, options.max_errors,
@@ -1924,6 +1948,60 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_drains_already_admitted_results_through_sqlite_writer() {
+        let db=history_fixture_db();
+        let marker=db.with_extension("stop");
+        let source=db.with_extension("flac");
+        std::fs::write(&source,b"synthetic immutable audio").unwrap();
+        let state=crate::batch::file_stat(&source).unwrap();
+        let mut report=fake_report();
+        report.audio_sha256=sha256_file(&source).unwrap();
+        let profiles=test_profiles(&report);
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let run_id=fixture_run(&conn,&profiles);
+        let mut progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        progress.set_cancel(crate::scan_cancel::Control::new(&marker).unwrap());
+        let mut summary=ScanSummary{
+            model_ids:vec!["genre".into(),"moodtheme".into()],
+            workers:2,bliss_tracks:3,checked:2,up_to_date:0,retained_failed:0,
+            retained_unverified:0,selection_skipped:0,pending:2,analyzed:0,
+            missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
+            limit_reached:false,cancelled:false,elapsed_seconds:0.0,
+            model_sessions_initialized:true,experimental_results:true,
+            priority:None,diagnostics:None,
+        };
+        let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
+        for track in ["one.flac","two.flac"]{
+            let mut r=fake_report();
+            r.audio_sha256=report.audio_sha256.clone();
+            let proof=crate::source_guard::SourceEvidence::begin(&source,Some(state)).unwrap();
+            proof.finish(&r.audio_sha256).unwrap();
+            tx.send((FeatureJob{track:track.into(),path:source.clone(),state},Ok((r,None,proof)))).unwrap();
+        }
+        drop(tx);
+        std::fs::write(&marker,b"").unwrap();
+        let mut diagnostics=ScanDiagnostics::default();
+        let mut monitor=crate::resources::ResourceMonitor::new();
+        let started=Instant::now();
+        for _ in 0..2 {
+            save_completion(&rx,&mut conn,&mut summary,&mut diagnostics,&mut monitor,
+                CompletionPolicy{expected:None,embedding_dir:None,profiles:&profiles,run_id},
+                &mut progress,started).unwrap();
+        }
+        assert!(summary.cancelled);
+        assert!(progress.poll_cancel());
+        assert_eq!(summary.analyzed,2);
+        assert_eq!(summary.pending,2);
+        assert_eq!(summary.failures,0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts WHERE outcome='success'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links",[],|r|r.get::<_,i64>(0)).unwrap(),4);
+        assert!(marker.exists());
+        drop(conn);
+        for path in [db,marker,source]{std::fs::remove_file(path).unwrap();}
+    }
+
+    #[test]
     fn history_migration_does_not_invent_provenance_or_require_reanalysis() {
         let db = history_fixture_db();
         let report = fake_report();
@@ -1976,7 +2054,7 @@ mod tests {
         let mut report = fake_report();
         report.preprocessing_version = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept), patch_streaming: false,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept), container_recovery: false, patch_streaming: false,
         }.preprocessing();
         for c in report.classifications.values_mut() {
             let labels: Vec<_> = c.scores.keys().cloned().collect();
@@ -2023,6 +2101,44 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),0);
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE track_file='song.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn recovered_features_keep_original_identity_and_durable_attempt_evidence() {
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy,RECOVERY_PREPROCESSING};
+        let db = history_fixture_db();
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        let mut report = fake_report();
+        report.preprocessing_version = RECOVERY_PREPROCESSING;
+        for c in report.classifications.values_mut() {
+            let labels:Vec<_> = c.scores.keys().cloned().collect();
+            c.model_key = storage::model_key_for(&c.embedding_model,&c.classification_model,
+                &c.models_sha256,report.preprocessing_version,c.aggregation,&labels,false).unwrap();
+        }
+        let mut diagnostic = DecoderDiagnostics::new(DecoderPolicy::Accept);
+        diagnostic.recovery = Some(crate::container_recovery::Evidence {
+            improvement_id:crate::container_recovery::ID,method:"id3_prefixed_riff_wave_mp3",
+            source_offset:12,extracted_bytes:128,extracted_sha256:"b".repeat(64),
+            original_decoder_error:"AudioLoader: Could not open file fixture".into(),
+        });
+        report.decoder_diagnostics = Some(diagnostic);
+        let state = (140,42);
+        assert!(persist_into(&mut conn,"source.mp3",&report,Some(state)).is_err());
+        let profiles = test_profiles(&report);
+        let run = fixture_run(&conn,&profiles);
+        persist_with_history(&mut conn,"source.mp3",&report,Some(state),Some(run)).unwrap();
+        let (hash,json):(String,String) = conn.query_row(
+            "SELECT audio_sha256,diagnostics_json FROM analysis_attempts WHERE track_file='source.mp3'",
+            [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(hash,report.audio_sha256);
+        let stored:serde_json::Value=serde_json::from_str(&json).unwrap();
+        assert_eq!(stored["recovery"]["extracted_sha256"],"b".repeat(64));
+        assert_eq!(stored["recovery"]["improvement_id"],crate::container_recovery::ID);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE audio_sha256=?1",
+            [&hash],|r|r.get::<_,usize>(0)).unwrap(),report.classifications.len());
+        assert_eq!(incremental_decision(&conn,"source.mp3",&profiles,state,None,RECOVERY_PREPROCESSING).unwrap(),IncrementalDecision::Current);
         drop(conn);
         std::fs::remove_file(db).unwrap();
     }
@@ -2228,7 +2344,7 @@ mod tests {
         let mk_backend = |fingerprint: &str| BackendChoice::Essentia {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: fingerprint.repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None, patch_streaming: false,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: None, container_recovery: false, patch_streaming: false,
         };
         let mut first = vec![original.clone()];
         let mut second = vec![original];
@@ -2242,7 +2358,7 @@ mod tests {
             executable: PathBuf::from("test-only-worker"),
             worker_sha256: "c".repeat(64),
             deployment_sha256: Some("d".repeat(64)),
-            timeout_seconds: 900, decoder_policy: None, patch_streaming: false,
+            timeout_seconds: 900, decoder_policy: None, container_recovery: false, patch_streaming: false,
         };
         retarget_profiles(&mut with_dependencies, &installed).unwrap();
         assert_eq!(
@@ -2266,7 +2382,7 @@ mod tests {
         let old_keys: Vec<_> = report.classifications.values().map(|r| r.model_key.clone()).collect();
         let backend = BackendChoice::Essentia {
             executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
-            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject), patch_streaming: false,
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Reject), container_recovery: false, patch_streaming: false,
         };
         report.preprocessing_version = backend.preprocessing();
         let profiles: Vec<_> = report.classifications.iter_mut().map(|(id, classifier)| {
