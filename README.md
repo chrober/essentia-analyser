@@ -59,3 +59,5 @@ Opt-in reanalysis and analysis-attempt provenance: see [analysis provenance and 
 Scan reporting: `scan-features --progress detailed|status|quiet` selects console presentation without changing persisted diagnostics or feature identity. See [scan progress modes](docs/scan-progress.md).
 
 Read-only diagnostic taxonomy: `diagnostic-report --db features.db --json` summarizes existing warnings and failed attempts using stable codes. See [diagnostic inventory](docs/diagnostic-inventory.md).
+
+Structured progress: `scan-features --progress-events new-run.jsonl` writes independent JSONL snapshots; `--lms-notify-port PORT --progress-run-id ID` enables optional loopback Lyrion notifications. See [scan event protocol](docs/scan-event-protocol.md).

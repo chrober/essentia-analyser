@@ -7,6 +7,7 @@ mod batch;
 mod features;
 mod scan_history;
 mod scan_progress;
+mod scan_events;
 mod diagnostic_inventory;
 mod song_embedding;
 mod essentia_worker;
@@ -187,6 +188,15 @@ enum Action {
         /// Does not alter SQLite diagnostics, feature identity or stdout summary.
         #[arg(long, value_enum, default_value = "detailed")]
         progress: scan_progress::ProgressMode,
+        /// Create a new JSONL file containing versioned progress snapshots.
+        #[arg(long)]
+        progress_events: Option<PathBuf>,
+        /// Optional local Lyrion JSON-RPC port (127.0.0.1 only).
+        #[arg(long, requires = "progress_run_id")]
+        lms_notify_port: Option<u16>,
+        /// Run correlation ID supplied by the supervising process.
+        #[arg(long)]
+        progress_run_id: Option<String>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -491,8 +501,13 @@ fn main() -> Result<()> {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
-            priority, progress, dry_run, json,
+            priority, progress, progress_events, lms_notify_port, progress_run_id, dry_run, json,
         } => {
+            let inline = lms_notify_port.is_none() && (audio_backend != "essentia" || decoder_warning_policy.is_some());
+            let mut progress = scan_progress::ScanProgress::new(progress, inline);
+            progress.set_events(scan_events::ScanEvents::new(progress_events.as_deref(),lms_notify_port,progress_run_id.as_deref(),dry_run)?);
+            progress.event_phase("initializing");
+            let result = (|| -> Result<()> {
             if tracks_file.is_some() && library_root.is_some() {
                 bail!("--library-root is only supported with --bliss-db");
             }
@@ -505,8 +520,7 @@ fn main() -> Result<()> {
             )?;
             // The unguarded legacy worker inherits stderr. Do not attempt
             // to redraw an inline status over uncontrolled native messages.
-            let inline = audio_backend != "essentia" || decoder_warning_policy.is_some();
-            let mut progress = scan_progress::ScanProgress::new(progress, inline);
+            progress.event_phase("verifying_backend");
             progress.phase(format_args!("SCAN: verifying audio backend"));
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
@@ -536,8 +550,14 @@ fn main() -> Result<()> {
             if result["failures"].as_u64().unwrap_or(0) > 0
                 || result["missing_files"].as_u64().unwrap_or(0) > 0
             {
+                progress.terminal_event("completed_with_errors");
                 bail!("Feature scan completed with failed or unavailable songs");
             }
+            progress.terminal_event("completed");
+            Ok(())
+            })();
+            if result.is_err() { progress.terminal_event("failed"); }
+            result?;
         }
         Action::InspectFeatures {
             db, track_keys, models, include_experimental, json,

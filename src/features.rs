@@ -868,9 +868,11 @@ fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Re
             let tracks = read_track_manifest(manifest)?;
             // Deny any existing symlink that escapes the permitted local audio root.
             // Unavailable files are handled by the scanner's usual missing-file policy.
+            progress.event_phase("validating_manifest");
             progress.phase(format_args!("MANIFEST: validating {} source paths", tracks.len()));
             for (index, track) in tracks.iter().enumerate() {
                 progress.update(format_args!("MANIFEST: {}/{} paths checked", index, tracks.len()), false, true);
+                progress.event_manifest(index,tracks.len(),false);
                 let path = crate::batch::source_path(track, None, Some(root))?;
                 if let Ok(resolved) = std::fs::canonicalize(&path) {
                     if !resolved.starts_with(&root_real) {
@@ -879,6 +881,7 @@ fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Re
                 }
             }
             progress.update(format_args!("MANIFEST: {}/{} paths checked", tracks.len(), tracks.len()), true, true);
+            progress.event_manifest(tracks.len(),tracks.len(),true);
             progress.finish();
             tracks
         }
@@ -1181,10 +1184,21 @@ fn record_scan_failure(
 }
 
 fn scan_status(progress: &mut ScanProgress, summary: &ScanSummary, started: Instant, dry_run: bool, force: bool) {
+    if !progress.status_mode() && !progress.has_events() { return; }
+    let counts = crate::scan_events::Counters {
+        catalog_tracks: summary.bliss_tracks, checked: summary.checked,
+        selected: summary.pending, analyzed: summary.analyzed, up_to_date: summary.up_to_date,
+        retained_failed: summary.retained_failed, retained_unverified: summary.retained_unverified,
+        selection_skipped: summary.selection_skipped, warned: summary.decoder_warned_accepted,
+        failed: summary.failures, missing: summary.missing_files,
+        decoder_rejected: summary.decoder_rejected, workers: summary.workers,
+        limit_reached: summary.limit_reached,
+    };
+    progress.event_counters(counts,force);
     if !progress.status_mode() { return; }
     let elapsed = started.elapsed().as_secs();
-    let retained = summary.up_to_date + summary.retained_failed + summary.retained_unverified;
-    let errors = summary.failures + summary.missing_files;
+    let retained = counts.retained();
+    let errors = counts.errors();
     let stage = if dry_run { "Preview" } else { "Scan" };
     // This denominator is the enumerated cohort, NOT the number of analyses
     // still required. Lazy scanning deliberately avoids an expensive pre-pass.
@@ -1215,6 +1229,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             }
         }
     }
+    progress.event_phase("verifying_profiles");
     progress.phase(format_args!("SCAN: verifying model profiles"));
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
@@ -1222,6 +1237,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
         check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)?;
     }
+    progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
     let tracks = selected_tracks(&options, progress)?;
     progress.phase(format_args!("SCAN: {} selected tracks; {}",
@@ -1257,6 +1273,8 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         experimental_results: true,
         priority: None, diagnostics: None,
     };
+    progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
+    scan_status(progress,&summary,started,options.dry_run,true);
     for track in tracks {
         // Bound attempted songs, not just successful writes. A broken ONNX
         // configuration cannot silently traverse the entire source library.
@@ -1265,6 +1283,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             break;
         }
         if summary.failures + summary.missing_files >= options.max_errors {
+            scan_status(progress,&summary,started,options.dry_run,true);
             bail!("Feature scan stopped after {} errors (--max-errors {}). Analyzed={}, attempted={}",
                 summary.failures + summary.missing_files, options.max_errors,
                 summary.analyzed, summary.pending);
@@ -1362,6 +1381,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                     }
                 }
                 summary.analyzed += 1;
+                progress.completed_track(&track);
                 progress.detail(format_args!("ANALYZED {} ({}/{})", track, summary.analyzed, summary.pending));
             }
             Err(error) => {
@@ -1410,7 +1430,7 @@ fn save_completion(
     progress: &mut ScanProgress,
     started: Instant,
 ) -> Result<()> {
-    let (job, result) = if progress.status_mode() {
+    let (job, result) = if progress.status_mode() || progress.has_events() {
         loop {
             match rx.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(value) => break value,
@@ -1447,6 +1467,7 @@ fn save_completion(
                     }
                 }
                 summary.analyzed += 1;
+                progress.completed_track(&job.track);
                 if let Some(max) = policy.expected {
                     progress.detail(format_args!("ANALYZED {} ({}/{})", job.track, summary.analyzed, max));
                 } else {
@@ -1514,6 +1535,8 @@ fn scan_parallel(
         priority: None, diagnostics: None,
     };
 
+    progress.event_phase("analysing");
+    scan_status(progress,&summary,started,false,true);
     // A single bounded task channel; only up to active jobs in flight.
     // The result channel contains small classification reports, not PCM audio.
     let (task_tx, task_rx) = mpsc::sync_channel::<FeatureJob>(pool_size);

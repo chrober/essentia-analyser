@@ -30,6 +30,7 @@ pub struct ScanProgress {
     inline: bool,
     last_update: Option<Instant>,
     line_width: usize,
+    events: Option<crate::scan_events::ScanEvents>,
 }
 
 impl ScanProgress {
@@ -43,12 +44,31 @@ impl ScanProgress {
             inline: mode == ProgressMode::Status && terminal,
             last_update: None,
             line_width: 0,
+            events: None,
         }
     }
 
     pub fn mode(&self) -> ProgressMode { self.mode }
     pub fn detailed(&self) -> bool { self.mode == ProgressMode::Detailed }
     pub fn status_mode(&self) -> bool { self.mode == ProgressMode::Status }
+    pub fn has_events(&self) -> bool { self.events.is_some() }
+    pub fn set_events(&mut self, events: Option<crate::scan_events::ScanEvents>) { self.events = events; }
+    pub fn event_phase(&mut self, phase: &'static str) {
+        if let Some(events) = &mut self.events { events.phase(phase); }
+    }
+    pub fn event_manifest(&mut self, checked: usize,total: usize,force: bool) {
+        if let Some(events) = &mut self.events { events.manifest(checked,total,force); }
+    }
+    pub fn event_counters(&mut self,counters: crate::scan_events::Counters,force: bool) {
+        if let Some(events) = &mut self.events { events.update(counters,force); }
+    }
+    pub fn completed_track(&mut self,track: &str) {
+        if let Some(events) = &mut self.events { events.completed_track(track); }
+    }
+    pub fn terminal_event(&mut self,state: &'static str) {
+        self.finish();
+        if let Some(mut events) = self.events.take() { events.finish(state); }
+    }
 
     /// The caller can avoid constructing long diagnostic strings in quiet or
     /// status modes. Essential error and explicitly requested preview lines
