@@ -118,7 +118,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
     let other_tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table'
            AND name NOT LIKE 'sqlite_%'
-           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics', 'feature_decode_messages', 'analysis_runs', 'analysis_attempts', 'feature_attempt_links')",
+           AND name NOT IN ('mood_models', 'mood_tracks', 'mood_track_state', 'feature_models', 'feature_tracks', 'feature_track_state', 'feature_decode_diagnostics', 'feature_decode_messages', 'analysis_runs', 'analysis_attempts', 'feature_attempt_links', 'feature_retired_tracks')",
         [],
         |row| row.get(0),
     )?;

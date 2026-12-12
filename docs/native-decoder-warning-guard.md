@@ -80,3 +80,5 @@ protocol can gain an explicit diagnostic field and boundary in future.
 No public binary artifact upload or license/distribution policy changes. Real
 worker behavior and Windows/NAS throughput require local verification; synthetic
 C++ fixture tests deliberately emit stderr after stdout to exercise attribution.
+
+On the subsequent analysis-provenance branch, [opt-in reanalysis](analysis-provenance-reanalysis.md) supersedes the older automatic retry semantics: unchanged rejected/failed observations are retained, explicit selections authorize retries, and successful historical vectors are not destroyed by a failed retry of unchanged source audio. The standalone parity and strict diagnostic contracts remain distinct.

@@ -499,6 +499,9 @@ fn persist_with_history(
             sample_rate: report.sample_rate,
         }), None,
     )).transpose()?;
+    if let Some(attempt_id) = attempt {
+        crate::scan_history::retire_stale_features(&tx,attempt_id,track_key,Some(&report.audio_sha256),state)?;
+    }
     for (id, classifier) in &report.classifications {
         // Standalone writes have unknown run provenance, not stale links.
         tx.execute("DELETE FROM feature_attempt_links WHERE track_file=?1 AND model_id=?2",
@@ -803,6 +806,7 @@ pub struct ScanOptions<'a> {
     pub library_root: Option<&'a str>,
     pub only_track: Option<&'a str>,
     pub reanalyse: Option<&'a str>,
+    pub allow_profile_migration: bool,
     pub requested_priority: Option<&'a str>,
     pub max_new: Option<usize>,
     pub max_errors: usize,
@@ -963,13 +967,20 @@ fn profile_conflicts(conn: &Connection, profiles: &[Profile]) -> Result<usize> {
     Ok(tracks.len())
 }
 
-fn check_profile_gate(conn: &Connection, profiles: &[Profile], reanalyse: Option<&str>) -> Result<()> {
+fn check_profile_gate(
+    conn: &Connection, profiles: &[Profile], reanalyse: Option<&str>,
+    allow_migration: bool, dry_run: bool,
+) -> Result<()> {
     let count = profile_conflicts(conn, profiles)?;
     if count > 0 {
         if reanalyse.is_none() {
             bail!("{count} tracks use different analysis fingerprints. Existing results retained; no implicit reanalysis or mixed-profile writes. Use a separate database or explicitly select --reanalyse incompatible (preview with --dry-run).");
         }
-        eprintln!("PROFILE MIGRATION OPT-IN: {count} tracks have different fingerprints; readers must pin exact model keys during partial migration");
+        if !dry_run && !allow_migration {
+            bail!("{count} tracks have different fingerprints. Explicit reanalysis selection alone does not authorize mixed-profile writes. Preview with --dry-run; use --allow-profile-migration only if you intend an in-place migration.");
+        }
+        eprintln!("PROFILE MIGRATION {}: {count} tracks have different fingerprints; readers must pin exact model keys during partial migration",
+            if dry_run { "PREVIEW" } else { "OPT-IN" });
     }
     Ok(())
 }
@@ -1002,6 +1013,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "max_new": options.max_new,
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
+        "allow_profile_migration": options.allow_profile_migration,
         "embedding_export": options.embedding_dir.is_some(),
         "bliss_db": options.bliss_db,
         "tracks_file": options.tracks_file,
@@ -1133,11 +1145,22 @@ fn count_retained(summary: &mut ScanSummary, decision: IncrementalDecision) -> b
     true
 }
 
+fn record_failed_attempt(
+    conn: &mut Connection, run_id: i64, track: &str, state: (i64,i64),
+    outcome: &str, error: &anyhow::Error,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    let attempt = crate::scan_history::record(&tx,run_id,track,Some(state),outcome,None,Some(error))?;
+    crate::scan_history::retire_stale_features(&tx,attempt,track,None,Some(state))?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn record_scan_failure(
     conn: &mut Connection, run_id: i64, track: &str, state: (i64,i64),
     profiles: &[Profile], error: &anyhow::Error,
 ) -> Result<bool> {
-    crate::scan_history::record(conn,run_id,track,Some(state),"analysis_failed",None,Some(error))?;
+    record_failed_attempt(conn,run_id,track,state,"analysis_failed",error)?;
     let rejected = error.downcast_ref::<crate::essentia_worker::DecoderRejected>().is_some();
     if rejected {
         // The history retains rejection evidence without destroying an earlier
@@ -1174,7 +1197,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
     retarget_profiles(&mut profiles, &options.backend)?;
     // Cheap database-only check before NAS manifest path validation.
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
-        check_profile_gate(&conn,&profiles,options.reanalyse)?;
+        check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)?;
     }
     let tracks = selected_tracks(&options)?;
     let cpu_cap = crate::parallel::available_worker_capacity();
@@ -1193,7 +1216,9 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
         Some(storage::open_scan_db(options.db)?)
     };
     let run_id = if options.dry_run { None } else {
-        Some(start_history(conn.as_ref().expect("writable database"), &options, &profiles)?)
+        let db = conn.as_ref().expect("writable database");
+        check_profile_gate(db,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
+        Some(start_history(db, &options, &profiles)?)
     };
     let mut engine = None;
     let mut summary = ScanSummary {
@@ -1270,7 +1295,7 @@ pub fn scan(options: ScanOptions<'_>) -> Result<ScanSummary> {
             ) {
                 Ok(created) => created,
                 Err(error) => {
-                    crate::scan_history::record(conn.as_ref().unwrap(),run_id.unwrap(),&track,Some(state),"analysis_failed",None,Some(&error))?;
+                    record_failed_attempt(conn.as_mut().unwrap(),run_id.unwrap(),&track,state,"analysis_failed",&error)?;
                     summary.failures += 1;
                     eprintln!("ANALYSIS FAILED {track}: {error:#}");
                     continue;
@@ -1377,7 +1402,7 @@ fn save_completion(
                 }
             }
             Err(err) => {
-                crate::scan_history::record(conn,policy.run_id,&job.track,Some(job.state),"storage_failed",None,Some(&err))?;
+                record_failed_attempt(conn,policy.run_id,&job.track,job.state,"storage_failed",&err)?;
                 summary.failures += 1;
                 eprintln!("STORAGE FAILED {}: {err:#}", job.track);
             }
@@ -1408,6 +1433,7 @@ fn scan_parallel(
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let mut conn = storage::open_scan_db(options.db)?;
+    check_profile_gate(&conn,&profiles,options.reanalyse,options.allow_profile_migration,false)?;
     let run_id = start_history(&conn,&options,&profiles)?;
     // Scan capacity is fixed at startup, independent of the number of
     // remaining songs or temporarily idle workers.
@@ -1618,7 +1644,7 @@ mod tests {
             only_track: None, max_new: None, max_errors: 5,
             threads: 1, workers: 2, dry_run: true,
             backend: BackendChoice::Rust,
-            reanalyse: None, requested_priority: None,
+            reanalyse: None, allow_profile_migration: false, requested_priority: None,
         };
         // Missing audio is a scanner-stage error, not silently lost in the manifest.
         assert_eq!(selected_tracks(&options).unwrap(),
@@ -1656,7 +1682,7 @@ mod tests {
             library_root: None, only_track: None, max_new: None,
             max_errors: 5, threads: 1, workers: 2, dry_run: true,
             backend: BackendChoice::Rust,
-            reanalyse: None, requested_priority: None,
+            reanalyse: None, allow_profile_migration: false, requested_priority: None,
         };
         assert!(selected_tracks(&options).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1777,7 +1803,7 @@ mod tests {
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         persist_into(&mut conn,"unknown.mp3",&report,None).unwrap();
         // Simulate the existing v3 database before this branch.
-        conn.execute_batch("DROP TABLE feature_attempt_links;
+        conn.execute_batch("DROP TABLE feature_retired_tracks; DROP TABLE feature_attempt_links;
             DROP TABLE analysis_attempts; DROP TABLE analysis_runs;").unwrap();
         drop(conn);
         let ro = storage::open_readonly_scan_db(&db).unwrap().unwrap();
@@ -1794,8 +1820,10 @@ mod tests {
         let mut changed = test_profiles(&report);
         changed[0].model_key = "new-fingerprint".into();
         assert_eq!(profile_conflicts(&ro,&changed).unwrap(),2);
-        assert!(check_profile_gate(&ro,&changed,None).is_err());
-        assert!(check_profile_gate(&ro,&changed,Some("incompatible")).is_ok());
+        assert!(check_profile_gate(&ro,&changed,None,false,false).is_err());
+        assert!(check_profile_gate(&ro,&changed,Some("incompatible"),false,true).is_ok());
+        assert!(check_profile_gate(&ro,&changed,Some("warned"),false,false).is_err());
+        assert!(check_profile_gate(&ro,&changed,Some("incompatible"),true,false).is_ok());
         assert!(select_reanalysis(Some(&ro),"song.mp3",&changed,Some("incompatible")).unwrap());
         assert!(!select_reanalysis(Some(&ro),"song.mp3",&profiles,Some("incompatible")).unwrap());
         assert!(!crate::scan_history::has_history(&ro).unwrap());
@@ -1865,6 +1893,37 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE attempt_id=?1",[attempt],|r|r.get::<_,i64>(0)).unwrap(),0);
         persist_into(&mut conn,"song.mp3",&report,Some(state)).unwrap();
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links WHERE track_file='song.mp3'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
+    fn known_changed_source_retires_old_vectors_without_destroying_history() {
+        let db = history_fixture_db();
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        let state = (1234, 42);
+        let mut report = fake_report();
+        let profiles = test_profiles(&report);
+        let run = fixture_run(&conn,&profiles);
+        persist_with_history(&mut conn,"song.mp3",&report,Some(state),Some(run)).unwrap();
+        let original: Vec<u8> = conn.query_row("SELECT scores_f32_le FROM feature_tracks WHERE model_id='genre'",[],|r|r.get(0)).unwrap();
+        let error = anyhow::anyhow!("changed source could not be decoded");
+        record_scan_failure(&mut conn,run,"song.mp3",(1235,42),&profiles,&error).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_track_state",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_attempt_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_retired_tracks WHERE reason='source_stat_changed' AND producing_attempt_id IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        let archived: Vec<u8> = conn.query_row("SELECT scores_f32_le FROM feature_retired_tracks WHERE model_id='genre'",[],|r|r.get(0)).unwrap();
+        assert_eq!(archived,original);
+        // A successful changed-source scan with only one requested head also
+        // retires unrequested heads tied to the previous source hash.
+        persist_with_history(&mut conn,"song2.mp3",&report,Some(state),Some(run)).unwrap();
+        report.audio_sha256 = "d".repeat(64);
+        report.classifications.remove("moodtheme");
+        persist_with_history(&mut conn,"song2.mp3",&report,Some(state),Some(run)).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file='song2.mp3' AND model_id='genre'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE track_file='song2.mp3' AND model_id='moodtheme'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_retired_tracks WHERE track_file='song2.mp3' AND reason='source_hash_changed'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         drop(conn);
         std::fs::remove_file(db).unwrap();
     }

@@ -15,9 +15,10 @@ policy). Do not loosen similarity consumers' fingerprint checks. The first
 implementation conservatively stops an ordinary scan before resolving NAS
 paths if any existing requested head has a different fingerprint. Existing
 features stay untouched. To analyse new tracks with a different profile,
-use a separate DB, or explicitly authorize migration. Partial explicit
-migration can produce mixed fingerprints; consumers must pin the intended key
-and not claim full coverage. Coherent-generation switching and semantic
+use a separate DB, or explicitly authorize migration with both a reanalysis
+selection and --allow-profile-migration. Preview does not require the migration
+flag. Partial explicit migration can produce mixed fingerprints; consumers
+must pin the intended key and not claim full coverage. Coherent-generation switching and semantic
 compatibility declarations need a separate design with feature consumers.
 
 ## CLI (scan-features only)
@@ -53,10 +54,17 @@ original warning text), and full error chains for failures. No attempt is
 recorded on a read-only preview. Completed feature vectors, their producing
 attempt and links are committed in the same SQLite transaction. Existing
 legacy vectors are not backfilled with invented attempts. Standalone feature
-writes clear stale producing-attempt links. Failed scan retries preserve
-previous successful vectors and their matching diagnostics. Old source
-results remain historical, not proof of current audio; consumers must check
-source identity and fingerprint. The older strict rejection table remains
+writes clear stale producing-attempt links. Failed scan retries preserve previous successful vectors and their matching
+diagnostics when source state is unchanged or unknown. When a completed attempt
+establishes a different source hash (success) or observes a changed source stat
+(failure), prior source-specific rows are archived in feature_retired_tracks,
+including their original vector, diagnostic capture and producing attempt link
+if known. They are removed from the current feature_tracks view atomically;
+this also prevents unrequested heads for the old source from staying active
+after a successful changed-source scan. Stat changes are conservative evidence,
+not proof of modified audio samples. Unavailable sources without a new stat,
+or changed bytes not detectable from the observed stat, cannot be certified
+current. Consumers must still check source identity and fingerprint. The older strict rejection table remains
 available for rejected tracks without prior results. Native protocol/transport
 failures may not supply structured stderr; error chains are recorded as available.
 History records completed observations, not interrupted in-flight jobs.

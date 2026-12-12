@@ -149,6 +149,10 @@ enum Action {
         /// Explicitly select a reanalysis cohort; never inferred from an analyser upgrade.
         #[arg(long, value_parser = ["warned", "failed", "incompatible", "all"])]
         reanalyse: Option<String>,
+        /// Separately authorize replacing rows under a different model fingerprint.
+        /// May produce mixed profiles until an explicitly selected migration completes.
+        #[arg(long, requires = "reanalyse")]
+        allow_profile_migration: bool,
         /// Maximum newly attempted tracks (successful or failed).
         #[arg(long)]
         max_new: Option<usize>,
@@ -469,7 +473,7 @@ fn main() -> Result<()> {
         }
         Action::ScanFeatures {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
-            source_root, only_track, reanalyse, max_new, max_errors, threads, workers,
+            source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
             priority, dry_run, json,
         } => {
@@ -494,7 +498,7 @@ fn main() -> Result<()> {
                 source_root: source_root.as_deref(),
                 library_root: library_root.as_deref(),
                 only_track: only_track.as_deref(),
-                reanalyse: reanalyse.as_deref(), requested_priority: priority.as_deref(),
+                reanalyse: reanalyse.as_deref(), allow_profile_migration, requested_priority: priority.as_deref(),
                 max_new, max_errors, threads, workers: worker_count,
                 dry_run, backend,
             })?;
@@ -629,7 +633,14 @@ mod manifest_cli_tests {
     fn feature_reanalysis_requires_explicit_selection() {
         let base = ["essentia-analyser","scan-features","--bliss-db","catalog.db","--db","features.db"];
         let cli = Cli::try_parse_from(base).unwrap();
-        assert!(matches!(cli.action, Action::ScanFeatures { reanalyse: None, .. }));
+        assert!(matches!(cli.action, Action::ScanFeatures { reanalyse: None, allow_profile_migration: false, .. }));
+        let mut migration = base.to_vec();
+        migration.push("--allow-profile-migration");
+        assert!(Cli::try_parse_from(migration).is_err());
+        let mut migration = base.to_vec();
+        migration.extend(["--reanalyse","warned","--allow-profile-migration"]);
+        let cli = Cli::try_parse_from(migration).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { allow_profile_migration: true, .. }));
         for mode in ["warned","failed","incompatible","all"] {
             let mut args = base.to_vec();
             args.extend(["--reanalyse",mode,"--dry-run"]);

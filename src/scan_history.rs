@@ -33,6 +33,34 @@ CREATE TABLE IF NOT EXISTS feature_attempt_links (
     attempt_id INTEGER NOT NULL REFERENCES analysis_attempts(attempt_id),
     PRIMARY KEY(track_file,model_id)
 );
+-- Retain prior vectors without exposing known-stale source identities to
+-- existing v3 readers, which only read feature_tracks.
+CREATE TABLE IF NOT EXISTS feature_retired_tracks (
+    retired_id INTEGER PRIMARY KEY,
+    track_file TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    model_key TEXT NOT NULL REFERENCES feature_models(model_key),
+    capability TEXT NOT NULL,
+    audio_sha256 TEXT NOT NULL,
+    scores_f32_le BLOB NOT NULL,
+    patches_analyzed INTEGER NOT NULL,
+    analyzed_at TEXT NOT NULL,
+    file_size INTEGER,
+    modified_ns INTEGER,
+    producing_attempt_id INTEGER REFERENCES analysis_attempts(attempt_id),
+    retired_by_attempt_id INTEGER NOT NULL REFERENCES analysis_attempts(attempt_id),
+    reason TEXT NOT NULL CHECK(reason IN ('source_hash_changed','source_stat_changed')),
+    decoder_status TEXT,
+    decoder_policy TEXT,
+    warning_count INTEGER,
+    stderr_lines INTEGER,
+    warning_messages_json TEXT,
+    other_stderr_messages_json TEXT,
+    warning_messages_omitted INTEGER,
+    other_stderr_messages_omitted INTEGER,
+    diagnostic_observed_at TEXT,
+    retired_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 "#;
 
 pub fn has_history(conn: &Connection) -> Result<bool> {
@@ -113,4 +141,50 @@ pub fn latest_failure(
         return Ok(Some(size.zip(modified)));
     }
     Ok(None)
+}
+
+
+/// Called inside the same transaction as the completed attempt. A failed
+/// retry of unchanged audio leaves its old successful vector active. If the
+/// source has a different verified hash (success) or observed stat (failure),
+/// preserve the prior vector and diagnostics in the archive instead.
+pub fn retire_stale_features(
+    conn: &Connection, attempt_id: i64, track: &str,
+    verified_hash: Option<&str>, state: Option<(i64,i64)>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO feature_retired_tracks(
+            track_file,model_id,model_key,capability,audio_sha256,scores_f32_le,
+            patches_analyzed,analyzed_at,file_size,modified_ns,producing_attempt_id,
+            retired_by_attempt_id,reason,decoder_status,decoder_policy,warning_count,
+            stderr_lines,warning_messages_json,other_stderr_messages_json,
+            warning_messages_omitted,other_stderr_messages_omitted,diagnostic_observed_at)
+         SELECT t.track_file,t.model_id,t.model_key,t.capability,t.audio_sha256,t.scores_f32_le,
+            t.patches_analyzed,t.analyzed_at,s.file_size,s.modified_ns,l.attempt_id,?5,
+            CASE WHEN ?2 IS NOT NULL THEN 'source_hash_changed' ELSE 'source_stat_changed' END,
+            d.status,d.policy,d.warning_count,d.stderr_lines,m.warning_messages_json,
+            m.other_stderr_messages_json,m.warning_messages_omitted,m.other_stderr_messages_omitted,d.observed_at
+         FROM feature_tracks t
+         LEFT JOIN feature_track_state s ON s.track_file=t.track_file AND s.model_id=t.model_id AND s.model_key=t.model_key
+         LEFT JOIN feature_attempt_links l ON l.track_file=t.track_file AND l.model_id=t.model_id
+         LEFT JOIN feature_decode_diagnostics d ON d.track_file=t.track_file AND d.model_id=t.model_id
+             AND d.model_key=t.model_key AND d.audio_sha256=t.audio_sha256
+         LEFT JOIN feature_decode_messages m ON m.track_file=d.track_file AND m.model_id=d.model_id AND m.model_key=d.model_key
+         WHERE t.track_file=?1 AND (
+             (?2 IS NOT NULL AND t.audio_sha256<>?2)
+             OR (?2 IS NULL AND (s.file_size<>?3 OR s.modified_ns<>?4))
+         )",
+        params![track,verified_hash,state.map(|s|s.0),state.map(|s|s.1),attempt_id],
+    )?;
+    conn.execute(
+        "DELETE FROM feature_attempt_links WHERE track_file=?1 AND model_id IN
+         (SELECT model_id FROM feature_retired_tracks WHERE retired_by_attempt_id=?2 AND track_file=?1)",
+        params![track,attempt_id],
+    )?;
+    conn.execute(
+        "DELETE FROM feature_tracks WHERE track_file=?1 AND model_id IN
+         (SELECT model_id FROM feature_retired_tracks WHERE retired_by_attempt_id=?2 AND track_file=?1)",
+        params![track,attempt_id],
+    )?;
+    Ok(())
 }
