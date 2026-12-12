@@ -6,6 +6,11 @@ mod engine;
 mod batch;
 mod features;
 mod scan_history;
+mod profile_identity;
+mod improvement_plan;
+mod scan_progress;
+mod scan_events;
+mod diagnostic_inventory;
 mod song_embedding;
 mod essentia_worker;
 mod feature_lookup;
@@ -181,6 +186,19 @@ enum Action {
         /// Also applies to native Essentia children through CreateProcess flags.
         #[arg(long, value_parser = ["normal", "below-normal", "above-normal"])]
         priority: Option<String>,
+        /// Console progress only: detailed per-track logs, compact status, or errors only.
+        /// Does not alter SQLite diagnostics, feature identity or stdout summary.
+        #[arg(long, value_enum, default_value = "detailed")]
+        progress: scan_progress::ProgressMode,
+        /// Create a new JSONL file containing versioned progress snapshots.
+        #[arg(long)]
+        progress_events: Option<PathBuf>,
+        /// Optional local Lyrion JSON-RPC port (127.0.0.1 only).
+        #[arg(long, requires = "progress_run_id")]
+        lms_notify_port: Option<u16>,
+        /// Run correlation ID supplied by the supervising process.
+        #[arg(long)]
+        progress_run_id: Option<String>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -199,6 +217,42 @@ enum Action {
         /// Explicitly expose unvalidated experimental predictions in Lab tests.
         #[arg(long)]
         include_experimental: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview potential beneficiaries of planned improvements; no analysis is performed.
+    ImprovementReport {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long,default_value="genre,moodtheme")]
+        models: String,
+        #[arg(long)]
+        include_tracks: bool,
+    },
+    /// Compare requested analysis identities to existing exact feature profiles, read-only.
+    ProfileReport {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long,default_value="models")]
+        models_dir: PathBuf,
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        #[arg(long,default_value="moodtheme,genre")]
+        models: String,
+        #[arg(long,default_value="rust",value_parser=["rust","essentia"])]
+        audio_backend: String,
+        #[arg(long)]
+        essentia_worker: Option<PathBuf>,
+        #[arg(long,value_parser=["reject","accept"])]
+        decoder_warning_policy: Option<String>,
+    },
+    /// Read-only diagnostic inventory from existing feature/attempt records.
+    DiagnosticReport {
+        #[arg(long)]
+        db: PathBuf,
+        /// Include distinct exact track keys per diagnostic code.
+        #[arg(long)]
+        include_tracks: bool,
         #[arg(long)]
         json: bool,
     },
@@ -475,8 +529,13 @@ fn main() -> Result<()> {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
-            priority, dry_run, json,
+            priority, progress, progress_events, lms_notify_port, progress_run_id, dry_run, json,
         } => {
+            let inline = lms_notify_port.is_none() && (audio_backend != "essentia" || decoder_warning_policy.is_some());
+            let mut progress = scan_progress::ScanProgress::new(progress, inline);
+            progress.set_events(scan_events::ScanEvents::new(progress_events.as_deref(),lms_notify_port,progress_run_id.as_deref(),dry_run)?);
+            progress.event_phase("initializing");
+            let result = (|| -> Result<()> {
             if tracks_file.is_some() && library_root.is_some() {
                 bail!("--library-root is only supported with --bliss-db");
             }
@@ -487,6 +546,10 @@ fn main() -> Result<()> {
             let mut priority_report = parallel::configure_scan_priority(
                 priority.as_deref(), is_auto, dry_run,
             )?;
+            // The unguarded legacy worker inherits stderr. Do not attempt
+            // to redraw an inline status over uncontrolled native messages.
+            progress.event_phase("verifying_backend");
+            progress.phase(format_args!("SCAN: verifying audio backend"));
             let backend = essentia_worker::BackendChoice::from_cli(
                 &audio_backend, essentia_worker.as_deref(), essentia_timeout_seconds,
             )?.with_decoder_policy(decoder_warning_policy.as_deref())?;
@@ -501,7 +564,8 @@ fn main() -> Result<()> {
                 reanalyse: reanalyse.as_deref(), allow_profile_migration, requested_priority: priority.as_deref(),
                 max_new, max_errors, threads, workers: worker_count,
                 dry_run, backend,
-            })?;
+            }, &mut progress)?;
+            progress.finish();
             priority_report.collect_native_workers();
             summary.set_priority_diagnostics(priority_report);
             if json {
@@ -514,8 +578,14 @@ fn main() -> Result<()> {
             if result["failures"].as_u64().unwrap_or(0) > 0
                 || result["missing_files"].as_u64().unwrap_or(0) > 0
             {
+                progress.terminal_event("completed_with_errors");
                 bail!("Feature scan completed with failed or unavailable songs");
             }
+            progress.terminal_event("completed");
+            Ok(())
+            })();
+            if result.is_err() { progress.terminal_event("failed"); }
+            result?;
         }
         Action::InspectFeatures {
             db, track_keys, models, include_experimental, json,
@@ -530,6 +600,41 @@ fn main() -> Result<()> {
                     println!("{}", track.track_file);
                     for (id, head) in &track.models {
                         println!("  {id}: {}", head.status);
+                    }
+                }
+            }
+        }
+        Action::ImprovementReport { db,models,include_tracks } => {
+            println!("{}",serde_json::to_string_pretty(&improvement_plan::inspect(&db,&models,include_tracks)?)?);
+        }
+        Action::ProfileReport { db,models_dir,registry,models,audio_backend,essentia_worker,decoder_warning_policy } => {
+            let backend=essentia_worker::BackendChoice::from_cli(&audio_backend,essentia_worker.as_deref(),900)?
+                .with_decoder_policy(decoder_warning_policy.as_deref())?;
+            println!("{}",serde_json::to_string_pretty(&features::compare_profiles(&db,&models_dir,registry.as_deref(),&models,&backend)?)?);
+        }
+        Action::DiagnosticReport { db, include_tracks, json } => {
+            let report = diagnostic_inventory::inspect(&db, include_tracks)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Diagnostic taxonomy v{}", report.taxonomy_version);
+                println!("Current features: {} tracks / {} heads; warned: {}; unknown diagnostics: {}",
+                    report.current_feature_tracks, report.current_feature_heads,
+                    report.current_warned_tracks, report.current_unknown_diagnostic_tracks);
+                println!("Attempt history: {} ({} completed, {} failed)",
+                    if report.attempt_history_available { "available" } else { "unavailable" },
+                    report.completed_attempts, report.failed_attempts);
+                for (section, buckets) in [
+                    ("Current feature observations", &report.current_feature_codes),
+                    ("Historical failed attempts", &report.failed_attempt_codes),
+                    ("Legacy rejection observations (may overlap history)", &report.legacy_rejection_codes),
+                ] {
+                    println!("{section}:");
+                    for (code,bucket) in buckets {
+                        println!("  {code}: {} distinct tracks, {} observations",bucket.tracks,bucket.observations);
+                        if let Some(keys) = &bucket.track_keys {
+                            for key in keys { println!("    {}", key.escape_debug()); }
+                        }
                     }
                 }
             }
@@ -627,6 +732,23 @@ mod manifest_cli_tests {
             "--db", "features.db",
         ]).unwrap();
         assert!(matches!(cli.action, Action::ScanFeatures { workers, .. } if workers == "1"));
+    }
+
+    #[test]
+    fn feature_progress_modes_are_explicit_and_detailed_is_default() {
+        use crate::scan_progress::ProgressMode;
+        let base = ["essentia-analyser","scan-features","--bliss-db","catalog.db","--db","features.db"];
+        let cli = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(cli.action, Action::ScanFeatures { progress: ProgressMode::Detailed, .. }));
+        for (name, expected) in [("detailed",ProgressMode::Detailed),("status",ProgressMode::Status),("quiet",ProgressMode::Quiet)] {
+            let mut args = base.to_vec();
+            args.extend(["--progress",name,"--json"]);
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.action, Action::ScanFeatures { progress, json: true, .. } if progress == expected));
+        }
+        let mut args = base.to_vec();
+        args.extend(["--progress","invalid"]);
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]
