@@ -433,12 +433,12 @@ impl EssentiaWorker {
                 let result = read_stream_response(&mut output,max_patches,|patch| {
                     tx.send(Message::Patch(patch)).map_err(|_| anyhow::anyhow!("Stream consumer closed"))
                 });
-                // A failed parse is never a successful terminal; kill/reap
-                // through caller rather than waiting on arbitrary trailing bytes.
-                let terminal = result?;
+                // Only complete success or typed error may be followed by EOF.
+                // On invalid protocol do not wait on arbitrary trailing bytes.
+                if result.as_ref().err().is_some_and(|e| e.downcast_ref::<StreamFrontendError>().is_none()) { return result; }
                 let mut extra=[0;1];
                 if output.read(&mut extra)? != 0 { bail!("Unexpected trailing EFW2 bytes"); }
-                Ok(terminal)
+                result
             })();
             let _ = tx.send(Message::Terminal(result));
         });
@@ -449,9 +449,12 @@ impl EssentiaWorker {
                 if remaining().is_zero() { bail!("EFW2 analysis deadline exceeded"); }
                 match rx.recv_timeout(remaining()).context("EFW2 response deadline or transport failure")? {
                     Message::Patch(patch) => { consume(patch)?; consumed+=1; }
-                    Message::Terminal(result) => break result?,
+                    Message::Terminal(result) => break result,
                 }
             };
+            if response.as_ref().err().is_some_and(|e| e.downcast_ref::<StreamFrontendError>().is_none()) {
+                return Err(response.err().expect("checked error"));
+            }
             let diagnostics = diagnostic_rx.recv_timeout(remaining())
                 .context("EFW2 diagnostic deadline or transport failure")??;
             let status = loop {
@@ -464,7 +467,7 @@ impl EssentiaWorker {
                 return Err(anyhow::Error::new(DecoderRejected(diagnostics)));
             }
             if !status.success() { bail!("EFW2 worker exited unsuccessfully: {status}{}", diagnostics.console_messages()); }
-            let (count,decode_seconds,features_seconds)=response;
+            let (count,decode_seconds,features_seconds)=response.with_context(|| format!("Native response failed{}",diagnostics.console_messages()))?;
             if consumed != count { bail!("EFW2 consumer count mismatch"); }
             Ok(StreamResult { count,decode_seconds,features_seconds,decoder_diagnostics:diagnostics })
         })();
@@ -659,6 +662,15 @@ fn u64le(input: &mut impl Read) -> Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+#[derive(Debug)]
+struct StreamFrontendError(String);
+impl std::fmt::Display for StreamFrontendError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"Essentia C++ frontend error: {}",self.0)
+    }
+}
+impl std::error::Error for StreamFrontendError {}
+
 /// Records have no variable patch sizes; terminal count must match observed
 /// patches. A finite safety ceiling is an error, never implicit truncation.
 fn read_stream_response(input:&mut impl Read, requested_cap:Option<usize>,
@@ -695,7 +707,7 @@ fn read_stream_response(input:&mut impl Read, requested_cap:Option<usize>,
                 if n>MAX_ERROR_BYTES { bail!("EFW2 error length exceeds bound"); }
                 let mut msg=vec![0;n];
                 input.read_exact(&mut msg)?;
-                bail!("Essentia C++ frontend error: {}",String::from_utf8(msg)?);
+                return Err(StreamFrontendError(String::from_utf8(msg)?).into());
             }
             _ => bail!("Invalid EFW2 record magic"),
         }
