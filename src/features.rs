@@ -824,6 +824,7 @@ impl ScanDiagnostics {
 pub struct ScanOptions<'a> {
     pub bliss_db: Option<&'a Path>,
     pub tracks_file: Option<&'a Path>,
+    pub excludes: &'a [String],
     pub embedding_dir: Option<&'a Path>,
     pub db: &'a Path,
     pub models_dir: &'a Path,
@@ -882,6 +883,9 @@ fn read_track_manifest(path: &Path) -> Result<Vec<String>> {
 }
 
 fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Vec<String>> {
+    if !options.excludes.is_empty() && (options.bliss_db.is_some() || options.tracks_file.is_some()) {
+        bail!("--exclude requires filesystem discovery");
+    }
     let mut tracks = match (options.bliss_db, options.tracks_file) {
         (Some(db), None) => storage::bliss_files(db)?,
         (None, Some(manifest)) => {
@@ -912,7 +916,22 @@ fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Re
             progress.finish();
             tracks
         }
-        _ => bail!("Specify exactly one of --bliss-db and --tracks-file"),
+        (None, None) => {
+            if options.library_root.is_some() { bail!("--library-root requires --bliss-db"); }
+            let root=options.source_root.context("Supply --source-root for filesystem discovery")?;
+            progress.event_phase("discovering_files");
+            progress.phase(format_args!("DISCOVERY: enumerating music directory"));
+            let discovered=crate::library_discovery::discover(root, options.excludes, |dirs, tracks| {
+                progress.check_cancel()?;
+                progress.update(format_args!("DISCOVERY: {dirs} directories; {tracks} audio files"), false, true);
+                Ok(())
+            })?;
+            progress.update(format_args!("DISCOVERY: {} directories; {} audio files; {} skipped links; {} excluded entries",
+                discovered.directories, discovered.tracks.len(), discovered.skipped_links, discovered.excluded_entries), true, true);
+            progress.finish();
+            discovered.tracks
+        }
+        _ => bail!("Choose filesystem discovery, --bliss-db or --tracks-file, not multiple catalogue inputs"),
     };
     if let Some(exact) = options.only_track {
         tracks.retain(|key| key == exact);
@@ -921,6 +940,14 @@ fn selected_tracks(options: &ScanOptions<'_>, progress: &mut ScanProgress) -> Re
         }
     }
     Ok(tracks)
+}
+
+fn selected_source_path(options: &ScanOptions<'_>, track: &str) -> Result<PathBuf> {
+    if options.bliss_db.is_none() && options.tracks_file.is_none() {
+        return crate::library_discovery::checked_path(
+            options.source_root.context("Missing source root")?, track);
+    }
+    crate::batch::source_path(track, options.library_root, options.source_root)
 }
 
 fn is_scan_complete(
@@ -1082,6 +1109,8 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "embedding_export": options.embedding_dir.is_some(),
         "bliss_db": options.bliss_db,
         "tracks_file": options.tracks_file,
+        "catalogue_source": if options.bliss_db.is_some() {"bliss"} else if options.tracks_file.is_some() {"manifest"} else {"filesystem"},
+        "discovery_exclusions": options.excludes,
         "source_root": options.source_root,
         "library_root": options.library_root,
         "only_track": options.only_track,
@@ -1354,9 +1383,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             summary.selection_skipped += 1;
             continue;
         }
-        let path = match crate::batch::source_path(
-            &track, options.library_root, options.source_root,
-        ) {
+        let path = match selected_source_path(&options, &track) {
             Ok(path) => path,
             Err(e) => {
                 if let Some(run_id) = run_id {
@@ -1680,9 +1707,7 @@ fn scan_parallel(
                 summary.selection_skipped += 1;
                 continue;
             }
-            let path = match crate::batch::source_path(
-                &track, options.library_root, options.source_root,
-            ) {
+            let path = match selected_source_path(&options, &track) {
                 Ok(path) => path,
                 Err(err) => {
                     crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;
@@ -1790,7 +1815,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "Artist/one.flac\nArtist/missing.flac\n").unwrap();
         let mut options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()),
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[],
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre",
@@ -1803,6 +1828,10 @@ mod tests {
         // Missing audio is a scanner-stage error, not silently lost in the manifest.
         assert_eq!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).unwrap(),
             vec!["Artist/one.flac", "Artist/missing.flac"]);
+        options.tracks_file = None;
+        assert_eq!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).unwrap(), vec!["Artist/one.flac"]);
+        assert!(selected_source_path(&options,"Artist/missing.flac").is_err());
+        options.tracks_file = Some(manifest.as_path());
         options.only_track = Some("Artist/one.flac");
         assert_eq!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).unwrap(), vec!["Artist/one.flac"]);
         options.only_track = Some("Artist/not-selected.flac");
@@ -1829,7 +1858,7 @@ mod tests {
         let manifest = dir.join("selected.txt");
         std::fs::write(&manifest, "linked.wav\n").unwrap();
         let options = ScanOptions {
-            bliss_db: None, tracks_file: Some(manifest.as_path()),
+            bliss_db: None, tracks_file: Some(manifest.as_path()), excludes: &[],
             embedding_dir: None, db: std::path::Path::new("unused.db"),
             models_dir: std::path::Path::new("unused-models"),
             registry: None, models: "genre", source_root: Some(music.as_path()),
@@ -2127,7 +2156,7 @@ mod tests {
             c.model_key=p.model_key.clone();
         }
         let options=ScanOptions{
-            bliss_db:None,tracks_file:None,embedding_dir:None,db:&db,
+            bliss_db:None,tracks_file:None,excludes:&[],embedding_dir:None,db:&db,
             models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
             source_root:None,library_root:None,only_track:None,reanalyse:None,
             allow_profile_migration:false,requested_priority:None,max_new:None,

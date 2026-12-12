@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Analyser,
     [Parameter(Mandatory=$true)][string]$Worker,
     [Parameter(Mandatory=$true)][string]$ModelsDir,
-    [Parameter(Mandatory=$true)][string]$BlissDb,
+    [string]$BlissDb,
     [Parameter(Mandatory=$true)][string]$MusicRoot,
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$Workers = 'auto',
@@ -15,7 +15,8 @@ param(
     [ValidateRange(1,100000)][int]$MaxErrors = 5,
     [ValidateRange(0,1000000)][int]$MaxNew = 0,
     [switch]$Run,
-    [switch]$Resume
+    [switch]$Resume,
+    [string[]]$Exclude = @()
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -30,7 +31,8 @@ function ExistingDirectory([string]$Path) {
 $Analyser = ExistingFile $Analyser
 $Worker = ExistingFile $Worker
 $ModelsDir = ExistingDirectory $ModelsDir
-$BlissDb = ExistingFile $BlissDb
+if ($BlissDb) { $BlissDb = ExistingFile $BlissDb }
+if ($BlissDb -and $Exclude.Count -gt 0) { throw 'Exclude is filesystem-only' }
 $MusicRoot = ExistingDirectory $MusicRoot
 if ($Workers -notmatch '^(auto|[1-9][0-9]*)$') { throw 'Workers must be auto or a positive integer' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -43,7 +45,7 @@ foreach ($protected in @($MusicRoot, $ModelsDir, (Split-Path -Parent $Analyser),
 }
 if ($OutputDirectory.StartsWith('\\')) { throw 'Use a local output directory, not a network share' }
 $Db = Join-Path $OutputDirectory 'essentia-features.sqlite'
-if ($Db.Equals($BlissDb, [StringComparison]::OrdinalIgnoreCase)) { throw 'Output cannot be Bliss database' }
+if ($BlissDb -and $Db.Equals($BlissDb, [StringComparison]::OrdinalIgnoreCase)) { throw 'Output cannot be Bliss database' }
 if (Test-Path -LiteralPath $OutputDirectory) {
     $item = Get-Item -LiteralPath $OutputDirectory
     if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -73,8 +75,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Analyser CLI smoke failed' }
 foreach ($flag in @('--bliss-db','--source-root','--models-dir','--essentia-worker','--workers','--priority','--max-errors','--decoder-warning-policy','--progress','--progress-events','--reanalyse','--allow-profile-migration','--json')) {
     if (-not $helpText.Contains($flag)) { throw "Incompatible analyser: missing $flag" }
 }
+if (-not $BlissDb -and -not $helpText.Contains("--exclude")) { throw "Analyser build does not support filesystem discovery" }
 Write-Host "=== VERIFIED LOCAL PREREQUISITES ==="
 Write-Host "Target: $Db"
+if ($BlissDb) { Write-Host "Catalogue: $BlissDb" } else { Write-Host "Catalogue: filesystem ($MusicRoot)" }
 Write-Host "Heads: genre,moodtheme; backend: original Essentia; workers: $Workers"
 Write-Host "Decoder: $DecoderWarningPolicy; progress: $Progress; priority: $Priority"
 Write-Host "Incremental only: no reanalysis or profile migration authorized"
@@ -92,13 +96,15 @@ try {
     # Recheck after acquiring the cooperative single-launcher lock.
     if ((Test-Path -LiteralPath $Db) -ne [bool]$Resume) { throw 'Sidecar existence changed; refusing scan' }
     $arguments = @(
-        'scan-features','--bliss-db',$BlissDb,'--db',$Db,
+        'scan-features','--db',$Db,
         '--models-dir',$ModelsDir,'--models','genre,moodtheme',
         '--source-root',$MusicRoot,'--audio-backend','essentia',
         '--essentia-worker',$Worker,'--workers',$Workers,'--threads','1',
         '--priority',$Priority,'--max-errors',"$MaxErrors",'--json',
         '--decoder-warning-policy',$DecoderWarningPolicy,'--progress',$Progress
     )
+    if ($BlissDb) { $arguments += @('--bliss-db',$BlissDb) }
+    foreach ($entry in $Exclude) { $arguments += @('--exclude',$entry) }
     if ($MaxNew -gt 0) { $arguments += @('--max-new',"$MaxNew") }
     $stamp = [Guid]::NewGuid().ToString('N')
     $log = Join-Path $OutputDirectory "scan-$stamp.json"
