@@ -2017,6 +2017,44 @@ mod tests {
     }
 
     #[test]
+    fn recovered_features_keep_original_identity_and_durable_attempt_evidence() {
+        use crate::essentia_worker::{DecoderDiagnostics,DecoderPolicy,RECOVERY_PREPROCESSING};
+        let db = history_fixture_db();
+        let mut conn = storage::open_scan_db(&db).unwrap();
+        let mut report = fake_report();
+        report.preprocessing_version = RECOVERY_PREPROCESSING;
+        for c in report.classifications.values_mut() {
+            let labels:Vec<_> = c.scores.keys().cloned().collect();
+            c.model_key = storage::model_key_for(&c.embedding_model,&c.classification_model,
+                &c.models_sha256,report.preprocessing_version,c.aggregation,&labels,false).unwrap();
+        }
+        let mut diagnostic = DecoderDiagnostics::new(DecoderPolicy::Accept);
+        diagnostic.recovery = Some(crate::container_recovery::Evidence {
+            improvement_id:crate::container_recovery::ID,method:"id3_prefixed_riff_wave_mp3",
+            source_offset:12,extracted_bytes:128,extracted_sha256:"b".repeat(64),
+            original_decoder_error:"AudioLoader: Could not open file fixture".into(),
+        });
+        report.decoder_diagnostics = Some(diagnostic);
+        let state = (140,42);
+        assert!(persist_into(&mut conn,"source.mp3",&report,Some(state)).is_err());
+        let profiles = test_profiles(&report);
+        let run = fixture_run(&conn,&profiles);
+        persist_with_history(&mut conn,"source.mp3",&report,Some(state),Some(run)).unwrap();
+        let (hash,json):(String,String) = conn.query_row(
+            "SELECT audio_sha256,diagnostics_json FROM analysis_attempts WHERE track_file='source.mp3'",
+            [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(hash,report.audio_sha256);
+        let stored:serde_json::Value=serde_json::from_str(&json).unwrap();
+        assert_eq!(stored["recovery"]["extracted_sha256"],"b".repeat(64));
+        assert_eq!(stored["recovery"]["improvement_id"],crate::container_recovery::ID);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks WHERE audio_sha256=?1",
+            [&hash],|r|r.get::<_,usize>(0)).unwrap(),report.classifications.len());
+        assert_eq!(incremental_decision(&conn,"source.mp3",&profiles,state,None,RECOVERY_PREPROCESSING).unwrap(),IncrementalDecision::Current);
+        drop(conn);
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[test]
     fn known_changed_source_retires_old_vectors_without_destroying_history() {
         let db = history_fixture_db();
         let mut conn = storage::open_scan_db(&db).unwrap();
