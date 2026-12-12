@@ -179,7 +179,7 @@ enum Action {
         #[arg(long)]
         only_track: Option<String>,
         /// Explicitly select a reanalysis cohort; never inferred from an analyser upgrade.
-        #[arg(long, value_parser = ["warned", "failed", "incompatible", "all"])]
+        #[arg(long, value_parser = ["warned", "failed", "incompatible", "improved", "all"])]
         reanalyse: Option<String>,
         /// Separately authorize replacing rows under a different model fingerprint.
         /// May produce mixed profiles until an explicitly selected migration completes.
@@ -756,7 +756,7 @@ mod manifest_cli_tests {
         migration.extend(["--reanalyse","warned","--allow-profile-migration"]);
         let cli = Cli::try_parse_from(migration).unwrap();
         assert!(matches!(cli.action, Action::ScanFeatures { allow_profile_migration: true, .. }));
-        for mode in ["warned","failed","incompatible","all"] {
+        for mode in ["warned","failed","incompatible","improved","all"] {
             let mut args = base.to_vec();
             args.extend(["--reanalyse",mode,"--dry-run"]);
             let cli = Cli::try_parse_from(args).unwrap();

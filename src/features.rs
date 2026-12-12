@@ -684,6 +684,8 @@ pub struct ScanSummary {
     retained_unverified: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic_admission: Option<AdmissionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    improvement_reanalysis: Option<ImprovementSummary>,
     selection_skipped: usize,
     pending: usize,
     analyzed: usize,
@@ -706,6 +708,14 @@ pub struct ScanSummary {
     track_reconciliation: Option<crate::track_reconciliation::MoveReport>,
 }
 
+
+#[derive(Debug,Serialize)]
+struct ImprovementSummary {
+    improvement_id:&'static str,
+    history_candidates:usize,
+    changed_source_skipped:usize,
+    unchanged_stat_selected:usize,
+}
 
 #[derive(Debug,Serialize)]
 struct AdmissionSummary {
@@ -1135,6 +1145,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "max_new": options.max_new,
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
+        "improvement_reanalysis_id": if options.reanalyse==Some("improved"){Some(crate::improvement_plan::enabled_rule(&options.backend)?.id)}else{None},
         "allow_profile_migration": options.allow_profile_migration,
         "semantic_admission_policy_sha256": options.admission_policy_sha256,
         "embedding_export": options.embedding_dir.is_some(),
@@ -1384,6 +1395,60 @@ fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
     }
 }
 
+fn improvement_selection(options:&ScanOptions<'_>)->Result<Option<crate::improvement_plan::RetrySelection>>{
+    if options.reanalyse!=Some("improved"){return Ok(None)}
+    if options.remove_missing||options.reconcile_moved||options.embedding_dir.is_some()
+        ||options.admission_policy.is_some()||options.admission_policy_sha256.is_some(){
+        bail!("Improvement reanalysis is separate from catalogue maintenance, embeddings and semantic admission")
+    }
+    let root=options.source_root.context("--reanalyse improved requires --source-root")?;
+    Ok(Some(crate::improvement_plan::RetrySelection::new(&options.backend,root,options.library_root)?))
+}
+
+fn improvement_summary(retry:Option<&crate::improvement_plan::RetrySelection>)->Option<ImprovementSummary>{
+    retry.map(|r|ImprovementSummary{improvement_id:r.rule.id,history_candidates:0,changed_source_skipped:0,unchanged_stat_selected:0})
+}
+
+/// None = not selected; Some(None) = ordinary scan/explicit old selection;
+/// Some(Some(evidence)) = diagnostic-driven selection pending current stat.
+fn selected_for_scan(conn:Option<&Connection>,track:&str,profiles:&[Profile],options:&ScanOptions<'_>,
+    retry:Option<&crate::improvement_plan::RetrySelection>,summary:&mut ScanSummary)
+    ->Result<Option<Option<crate::improvement_plan::RetryEvidence>>>{
+    if let Some(retry)=retry{
+        let db=conn.context("Improvement reanalysis requires an existing feature database")?;
+        let ids:Vec<_>=profiles.iter().map(|p|p.descriptor.id.as_str()).collect();
+        if let Some(evidence)=retry.evidence(db,track,&ids)?{
+            summary.improvement_reanalysis.as_mut().expect("improvement summary").history_candidates+=1;
+            return Ok(Some(Some(evidence)))
+        }
+    }else if select_reanalysis(conn,track,profiles,options.reanalyse)?{return Ok(Some(None))}
+    summary.selection_skipped+=1;
+    Ok(None)
+}
+
+fn retry_source_path(options:&ScanOptions<'_>,track:&str,retry:Option<&crate::improvement_plan::RetrySelection>)->Result<PathBuf>{
+    let path=selected_source_path(options,track)?;
+    if let Some(retry)=retry{
+        return retry.checked_source(&path,options.source_root.context("Missing improvement source root")?)
+    }
+    Ok(path)
+}
+
+fn retry_stat_matches(evidence:Option<crate::improvement_plan::RetryEvidence>,state:(i64,i64),
+    track:&str,summary:&mut ScanSummary,progress:&mut ScanProgress)->bool{
+    let Some(evidence)=evidence else{return true};
+    let report=summary.improvement_reanalysis.as_mut().expect("improvement summary");
+    if evidence.state!=state{
+        report.changed_source_skipped+=1;
+        summary.selection_skipped+=1;
+        progress.detail(format_args!("IMPROVEMENT SKIP {track}: source stat changed since attempt {}",evidence.attempt_id));
+        return false
+    }
+    report.unchanged_stat_selected+=1;
+    progress.detail(format_args!("IMPROVEMENT CANDIDATE {track}: {} (attempt {})",report.improvement_id,evidence.attempt_id));
+    true
+}
+
 fn reconcile_catalogue(
     conn:Option<&mut Connection>, options:&ScanOptions<'_>, profiles:&[Profile], tracks:&[String],
     run_id:Option<i64>, progress:&mut ScanProgress,
@@ -1421,10 +1486,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
     let admission=load_admission(&options,&profiles)?;
+    let retry=improvement_selection(&options)?;
     // Cheap database-only check before NAS manifest path validation.
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
         scan_profile_gate(&conn,&profiles,&options,admission.as_ref())?;
-    } else if admission.is_some(){bail!("Runtime admission requires an existing v4 database")}
+    } else if admission.is_some()||retry.is_some(){bail!("Admission and improvement reanalysis require an existing feature database")}
     progress.check_cancel()?;
     progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
@@ -1440,7 +1506,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         bail!("Parallel analysis requires --threads 1 to avoid ONNX oversubscription");
     }
     if options.workers > 1 && !options.dry_run {
-        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref());
+        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref(),retry.as_ref());
     }
     let mut conn = if options.dry_run {
         storage::open_readonly_scan_db(options.db)?
@@ -1464,6 +1530,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
         semantic_admission:admission_summary(admission.as_ref()),
+        improvement_reanalysis:improvement_summary(retry.as_ref()),
     };
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
@@ -1483,14 +1550,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         }
         summary.checked += 1;
         scan_status(progress, &summary, started, options.dry_run, false);
-        if !select_reanalysis(conn.as_ref(), &track, &profiles, options.reanalyse)? {
-            summary.selection_skipped += 1;
-            continue;
-        }
-        let path = match selected_source_path(&options, &track) {
+        let Some(evidence)=selected_for_scan(conn.as_ref(),&track,&profiles,&options,retry.as_ref(),&mut summary)? else{continue};
+        let path = match retry_source_path(&options,&track,retry.as_ref()) {
             Ok(path) => path,
             Err(e) => {
-                if let Some(run_id) = run_id {
+                if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"mapping_failed",None,Some(&e))?;
                 }
                 summary.failures += 1;
@@ -1501,7 +1565,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         let state = match crate::batch::file_stat(&path) {
             Ok(stat) => stat,
             Err(error) => {
-                if let Some(run_id) = run_id {
+                if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"source_unavailable",None,Some(&error))?;
                 }
                 summary.missing_files += 1;
@@ -1509,6 +1573,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                 continue;
             }
         };
+        if !retry_stat_matches(evidence,state,&track,&mut summary,progress){continue}
         if options.dry_run {
             if let Some(expected)=summary.track_reconciliation.as_ref().and_then(|r|r.planned.get(&track)) {
                 if *expected!=state {bail!("Source changed after reconciliation preview")}
@@ -1709,6 +1774,7 @@ fn scan_parallel(
     started: Instant,
     progress: &mut ScanProgress,
     admission:Option<&crate::semantic_admission::Admission>,
+    retry:Option<&crate::improvement_plan::RetrySelection>,
 ) -> Result<ScanSummary> {
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1739,6 +1805,7 @@ fn scan_parallel(
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
         semantic_admission:admission_summary(admission),
+        improvement_reanalysis:improvement_summary(retry),
     };
 
     progress.event_phase("analysing");
@@ -1818,14 +1885,11 @@ fn scan_parallel(
             }
             summary.checked += 1;
             scan_status(progress, &summary, started, false, false);
-            if !select_reanalysis(Some(&conn), &track, &profiles, options.reanalyse)? {
-                summary.selection_skipped += 1;
-                continue;
-            }
-            let path = match selected_source_path(&options, &track) {
+            let Some(evidence)=selected_for_scan(Some(&conn),&track,&profiles,&options,retry,&mut summary)? else{continue};
+            let path = match retry_source_path(&options,&track,retry) {
                 Ok(path) => path,
                 Err(err) => {
-                    crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;
+                    if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;}
                     summary.failures += 1;
                     progress.message(format_args!("MAPPING ERROR {track}: {err:#}"));
                     continue;
@@ -1834,12 +1898,13 @@ fn scan_parallel(
             let state = match crate::batch::file_stat(&path) {
                 Ok(state) => state,
                 Err(err) => {
-                    crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;
+                    if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;}
                     summary.missing_files += 1;
                     progress.message(format_args!("SOURCE UNAVAILABLE {}: {err:#}", path.display()));
                     continue;
                 }
             };
+            if !retry_stat_matches(evidence,state,&track,&mut summary,progress){continue}
             if handle_admission(Some(&conn),&options,admission,&track,state,&mut summary,progress)?{continue}
             if options.reanalyse.is_none() {
                 let decision = incremental_decision(
@@ -2218,7 +2283,7 @@ mod tests {
             missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
             limit_reached:false,cancelled:false,elapsed_seconds:0.0,
             model_sessions_initialized:true,experimental_results:true,
-            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,
+            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,improvement_reanalysis:None,
         };
         let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
         for track in ["one.flac","two.flac"]{
