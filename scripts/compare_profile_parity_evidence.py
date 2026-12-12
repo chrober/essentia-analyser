@@ -172,7 +172,8 @@ def extract(path):
     return dict(sha256=before, identity=identity, profiles=profiles, tracks=tracks)
 
 
-def compare(baseline, candidate, manifest):
+def paired_evidence(baseline, candidate, manifest):
+    """Return the public aggregate report and private verified cohort records."""
     manifest=manifest.resolve(strict=True)
     require(manifest.is_file() and manifest.stat().st_size<=4*1024*1024, 'Invalid manifest')
     raw=manifest.read_bytes()
@@ -219,13 +220,20 @@ def compare(baseline, candidate, manifest):
     equal=all(d['different_values']==0 for d in differences.values())
     def provenance(side):
         return {k:side[k] for k in ('sha256','identity','profiles')}
-    return dict(schema='essentia-exact-parity-evidence-v1',
+    report = dict(schema='essentia-exact-parity-evidence-v1',
                 status='EXACT_ON_COHORT' if equal else 'DIFFERENT_ON_COHORT',
                 baseline=provenance(left),candidate=provenance(right),
                 manifest_sha256=hashlib.sha256(raw).hexdigest(),
                 paired_tracks=len(left['tracks']),coverage=counts,heads=differences,
                 admission_granted=False,source_audio_rehashed=False,
                 note='Only stored, linked evidence for two closed successful cohorts. No general equivalence, recovery admission, consumer acceptance or source freshness claim.')
+
+    return report, left, right
+
+
+def compare(baseline, candidate, manifest):
+    # Preserve the aggregate-only v1 report contract.
+    return paired_evidence(baseline, candidate, manifest)[0]
 
 
 if __name__ == '__main__':
