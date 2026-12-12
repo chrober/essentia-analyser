@@ -6,6 +6,8 @@ Read-only cohort/audio validation. No scanner admission or database writes.
 import argparse
 import hashlib
 import json
+import os
+import sqlite3
 from pathlib import Path
 import stat
 import sys
@@ -58,7 +60,6 @@ def hash_source(path, size):
     remaining = size
     with path.open('rb') as f:
         # Bound actual bytes read even if the file grows during hashing.
-        import os
         require(stable_stamp(os.fstat(f.fileno())) == stable_stamp(before),
                 'Source changed before hash')
         while remaining:
@@ -81,7 +82,7 @@ def validate_profile(side):
     modes = set()
     for profile in side['profiles'].values():
         preprocessing = profile['preprocessing']
-        require(preprocessing.startswith(prefix), 'Unknown/unguarded preprocessing')
+        require(isinstance(preprocessing, str) and preprocessing.startswith(prefix), 'Unknown/unguarded preprocessing')
         mode = preprocessing[len(prefix):]
         require(mode in MODES and tuple(identity['improvements']) == MODES[mode],
                 'Unknown or unsupported preprocessing/improvement combination')
@@ -137,12 +138,24 @@ def binding(baseline, candidate, manifest, source_root):
             and file_hash(manifest) == report['manifest_sha256'],
             'Cohort evidence changed during source verification')
     observed = [members[key] for key in sorted(members)]
-    ordinary = sum(m['diagnostic_class'] == 'clean' and m['patches'] <= PATCH_LIMIT
-                   for m in observed)
+    ordinary = len({m['audio_sha256'] for m in observed
+                    if m['diagnostic_class'] == 'clean' and m['patches'] <= PATCH_LIMIT})
     return dict(direction='baseline-to-candidate', evidence=report,
                 evidence_sha256=digest(report), source_audio_rehashed=True,
                 observed_content=observed, distinct_ordinary_clean_content=ordinary,
-                source_mode=source_mode, target_mode=target_mode)
+                source_mode=source_mode, target_mode=target_mode,
+                scope_contract={
+                    'all_scopes': {'exact_producing_profile_and_recipe': True,
+                                   'original_executable_and_native_build': True,
+                                   'same_reviewed_platform': True,
+                                   'current_source_sha256_verified': True,
+                                   'complete_guarded_diagnostics': True,
+                                   'recovered_audio_allowed': False},
+                    OBSERVED: {'require_membership_tuple': True},
+                    ORDINARY: {'require_membership_tuple': False, 'max_patches': PATCH_LIMIT,
+                               'warning_count': 0, 'stderr_lines': 0,
+                               'reviewed_extrapolation': True},
+                })
 
 
 def prepare(baseline, candidate, manifest, source_root):
@@ -250,7 +263,7 @@ def main():
         else:
             result = verify(args.review, args.expected_review_sha256, *inputs)
             print(json.dumps(result, indent=2, ensure_ascii=False))
-    except (ValueError, OSError, TypeError, KeyError) as error:
+    except (ValueError, OSError, TypeError, KeyError, sqlite3.Error) as error:
         print('REVIEW REFUSED: ' + str(error), file=sys.stderr)
         return 1
     return 0

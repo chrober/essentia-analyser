@@ -61,6 +61,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_audit_windows_native_release.py'
           python3 -m unittest discover -s tests -p 'test_triage_windows_native_license_gaps.py'
           python3 -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
+          python3 -m unittest discover -s tests -p 'test_review_profile_admission.py'
       - name: Test optional process-tree benchmark tooling
         shell: bash
         run: |
@@ -105,6 +106,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
           if ($LASTEXITCODE -ne 0) { throw 'Profile evidence tests failed' }
+          python -m unittest discover -s tests -p 'test_review_profile_admission.py'
+          if ($LASTEXITCODE -ne 0) { throw 'Profile admission review tests failed' }
       - name: Test optional process-tree benchmark tooling
         shell: pwsh
         run: |
