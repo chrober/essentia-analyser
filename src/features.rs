@@ -1816,7 +1816,10 @@ mod tests {
         let mut conn = storage::open_scan_db(&db).unwrap();
         let state = (1234, 42);
         let mut report = fake_report();
-        report.preprocessing_version = DecoderPolicy::Accept.preprocessing();
+        report.preprocessing_version = BackendChoice::Essentia {
+            executable: PathBuf::from("fixture"), worker_sha256: "a".repeat(64),
+            deployment_sha256: None, timeout_seconds: 900, decoder_policy: Some(DecoderPolicy::Accept),
+        }.preprocessing();
         for c in report.classifications.values_mut() {
             let labels: Vec<_> = c.scores.keys().cloned().collect();
             c.model_key = storage::model_key_for(&c.embedding_model,&c.classification_model,
