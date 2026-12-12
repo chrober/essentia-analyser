@@ -34,15 +34,15 @@ feature coverage. The plugin should query its own cached counts of
 published generations separately. No guessed ETA.
 
 Phases: initializing, verifying_backend, verifying_profiles,
-selecting_sources, validating_manifest, previewing, analysing, finished.
+selecting_sources, validating_manifest, previewing, analysing, cancelling, finished.
 Running snapshots are throttled to two seconds (phase transitions and
 final snapshots can bypass throttling). No fake heartbeat during a
 blocking synchronous source operation. Parallel completion waits can
-refresh elapsed time. Terminals: completed, completed_with_errors, failed.
+refresh elapsed time. Terminals: completed, completed_with_errors, failed, cancelled.
 Completed can be a bounded run with limit_reached=true. A failed
 snapshot contains last observed counters, not a guarantee of full
 accounting of in-flight work. Crashes, kills and process cancellation
-may not send a terminal event. Graceful cancellation is a later milestone.
+may not send a terminal event. Cooperative marker-based cancellation drains active jobs before the cancelled terminal; hard kills still cannot guarantee a terminal. See scan-cancellation.md.
 The supervisor must independently reap and inspect exit status.
 
 Local JSON-RPC envelope:
@@ -85,4 +85,4 @@ remains explicit and outside the scan progress protocol.
 Tests cover JSONL terminal snapshots, throttling, no overwrite, exact
 RPC payload, bounded local loopback exchange and invalid configuration.
 Actual Lyrion JSON-RPC dispatch, settings-page rendering, remote mode,
-and graceful cancellation remain integration milestones.
+and real supervised cancellation remain integration milestones.

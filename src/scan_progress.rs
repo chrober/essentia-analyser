@@ -31,6 +31,8 @@ pub struct ScanProgress {
     last_update: Option<Instant>,
     line_width: usize,
     events: Option<crate::scan_events::ScanEvents>,
+    cancel: Option<crate::scan_cancel::Control>,
+    cancelling: bool,
 }
 
 impl ScanProgress {
@@ -45,6 +47,8 @@ impl ScanProgress {
             last_update: None,
             line_width: 0,
             events: None,
+            cancel: None,
+            cancelling: false,
         }
     }
 
@@ -52,6 +56,21 @@ impl ScanProgress {
     pub fn detailed(&self) -> bool { self.mode == ProgressMode::Detailed }
     pub fn status_mode(&self) -> bool { self.mode == ProgressMode::Status }
     pub fn has_events(&self) -> bool { self.events.is_some() }
+    pub fn has_cancel(&self) -> bool { self.cancel.is_some() }
+    pub fn set_cancel(&mut self,control:crate::scan_cancel::Control){self.cancel=Some(control);}
+    pub fn poll_cancel(&mut self)->bool{
+        if self.cancelling{return true;}
+        if self.cancel.as_mut().is_some_and(|c|c.poll()){
+            self.cancelling=true;
+            self.event_phase("cancelling");
+            self.message(format_args!("CANCELLING: no new tracks will be admitted; draining active analyses"));
+        }
+        self.cancelling
+    }
+    pub fn check_cancel(&mut self)->anyhow::Result<()>{
+        if self.poll_cancel(){return Err(crate::scan_cancel::Cancelled.into());}
+        Ok(())
+    }
     pub fn set_events(&mut self, events: Option<crate::scan_events::ScanEvents>) { self.events = events; }
     pub fn event_phase(&mut self, phase: &'static str) {
         if let Some(events) = &mut self.events { events.phase(phase); }

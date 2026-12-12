@@ -10,6 +10,7 @@ mod profile_identity;
 mod improvement_plan;
 mod scan_progress;
 mod scan_events;
+mod scan_cancel;
 mod diagnostic_inventory;
 mod song_embedding;
 mod essentia_worker;
@@ -199,6 +200,10 @@ enum Action {
         /// Run correlation ID supplied by the supervising process.
         #[arg(long)]
         progress_run_id: Option<String>,
+        /// Stop admitting work when this initially absent private marker appears.
+        /// Active analyses finish and persist before exit.
+        #[arg(long)]
+        cancel_file: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -529,10 +534,13 @@ fn main() -> Result<()> {
             bliss_db, tracks_file, embedding_dir, db, models_dir, registry, models, library_root,
             source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy,
-            priority, progress, progress_events, lms_notify_port, progress_run_id, dry_run, json,
+            priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
         } => {
             let inline = lms_notify_port.is_none() && (audio_backend != "essentia" || decoder_warning_policy.is_some());
             let mut progress = scan_progress::ScanProgress::new(progress, inline);
+            if let Some(path)=cancel_file.as_deref(){
+                progress.set_cancel(scan_cancel::Control::new(path)?);
+            }
             progress.set_events(scan_events::ScanEvents::new(progress_events.as_deref(),lms_notify_port,progress_run_id.as_deref(),dry_run)?);
             progress.event_phase("initializing");
             let result = (|| -> Result<()> {
@@ -575,6 +583,10 @@ fn main() -> Result<()> {
             }
             // Same nonzero exit contract as the legacy scanner.
             let result = serde_json::to_value(&summary)?;
+            if result["cancelled"].as_bool().unwrap_or(false) {
+                progress.terminal_event("cancelled");
+                return Err(scan_cancel::Cancelled.into());
+            }
             if result["failures"].as_u64().unwrap_or(0) > 0
                 || result["missing_files"].as_u64().unwrap_or(0) > 0
             {
@@ -584,7 +596,9 @@ fn main() -> Result<()> {
             progress.terminal_event("completed");
             Ok(())
             })();
-            if result.is_err() { progress.terminal_event("failed"); }
+            if let Err(error)=&result {
+                progress.terminal_event(if error.downcast_ref::<scan_cancel::Cancelled>().is_some() {"cancelled"} else {"failed"});
+            }
             result?;
         }
         Action::InspectFeatures {
