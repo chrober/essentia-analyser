@@ -1,9 +1,9 @@
 # Native PCM streaming prototype (stage 2)
 
-This stage builds on native patch streaming v1 (merged PR #17). It exposes
-`essentia-worker --stream-audio` for direct, private EFW2 DSP experiments only.
-The Rust scanner does not select this mode. No new analysis identity is
-admitted, no production scan changes, and no existing results are relabelled.
+This stage builds on native patch streaming v1 (merged PR #17). It exposes `essentia-worker --stream-audio` and the explicit experimental
+scanner option `--native-pcm-streaming`. Existing defaults and exact stored
+keys are unchanged. No cross-profile admission, production activation or
+relabeling of existing results.
 
 ## Pinned upstream evidence
 
@@ -70,7 +70,7 @@ minus pipe writes), not directly comparable isolated decode timings.
    real long-track parity; do not infer general compatibility from a
    handful of synthetic fixtures.
 
-Gates 1–3 passed in the private Windows validation on 2026-12-12, as documented below. Source inclusion of the native-only prototype is permitted; gate 4 remains required for scanner activation. The measurements do not prove bounded memory for every upstream input. No public binary distribution is approved.
+Gates 1–3 passed in the private Windows validation on 2026-12-12, as documented below. Source inclusion of the native prototype and explicit experimental scanner option is permitted; gate 4 remains required for productive use. The measurements do not prove bounded memory for every upstream input. No public binary distribution is approved.
 
 
 ## Controlled Windows native memory measurement
@@ -141,6 +141,38 @@ a general constant-memory guarantee, nor a feature compatibility admission.
 No ONNX models were executed. Real music, decoder-warning behavior in the
 new scanner-selected mode, the complete producing-attempt contract, full
 scanner process-tree memory and Raspberry Pi remain unvalidated.
-The scanner continues to select only the previously available modes.
-The PCM prototype remains native-only until the explicit activation gate
-is implemented and validated. No production binary release or deployment.
+The new scanner option is experimental and off by default. Its real full-song ONNX parity and complete process-tree resource validation are outstanding. No production binary release or deployment.
+
+
+## Explicit experimental scanner activation
+
+Use `--native-pcm-streaming --audio-backend essentia --essentia-worker <verified-worker> --decoder-warning-policy accept` with analyze-features, scan-features or profile-report. The worker must support --stream-audio; there is no fallback to another mode. Both decoder policies are supported with distinct exact preprocessing identities. PCM streaming is mutually exclusive with --native-patch-streaming and --container-recovery. The guarded EFW2 transport, bounded queue, per-track inference accumulation, deadline, complete diagnostic capture, terminal count, EOF and exit verification are reused without changing the native DSP implementation. The full audio source guard and transactional producing-attempt links apply to scans. Standalone analyze-features is a read-only probe in this mode; persistence requires scan-features. Run provenance records native-pcm-streaming-v1 in the analysis recipe. Existing exact-key profile gate remains in force. No automatic reanalysis or migration.
+
+Run the new private full-song ONNX/SQLite gate **after the full-library scan completes**:
+
+```powershell
+python scripts/validate_native_pcm_streaming.py `
+  --analyser <verified-analyser.exe> --worker <verified-worker.exe> `
+  --models-dir <models> --source-root <source-root> `
+  --manifest <exact-relative-track-list.txt> `
+  --long-key <exact-long-track-key> --expected-long-patches <independent-count> `
+  --output-root <private-existing-directory>
+```
+
+Use 2–32 known playable tracks, including one ordinary control and a track
+with independently determined full patch count above 2048. Use forward-slash
+portable relative keys. Optional --registry and --workers 1 or 2; default 1,
+one inference thread, identical settings and same worker/analyser binary in
+both scans. The harness independently hashes sources before and after each
+scan; it creates two fresh sidecars, first buffered EFW2 then PCM EFW2.
+The existing compatibility-evidence verifier checks exact keys, complete
+linked provenance, complete decoder diagnostics and byte equality of
+both stored heads on the complete independently specified cohort.
+Full long-track results, not just prefixes, are compared. The report
+must show the independent full patch count in both modes and distinct
+expected producing improvement recipes. The report remains evidence
+only, no admission. The harness does not measure process-tree RAM,
+does not validate recovered inputs, and does not execute strict-warning
+real native failures; those remain separate activation checks.
+The private output directory contains logs and source identities; share
+only the aggregate validation-report.json. No production DB is opened.
