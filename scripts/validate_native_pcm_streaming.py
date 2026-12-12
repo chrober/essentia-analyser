@@ -7,7 +7,6 @@ No model download, source repair, profile admission or production DB access.
 import argparse
 import json
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 from compare_profile_parity_evidence import compare, extract, file_hash, require
@@ -18,8 +17,9 @@ def sources(root, manifest):
     require(2 <= len(keys) <= 32 and len(keys)==len(set(keys)), 'Use 2–32 distinct exact relative keys')
     result = {}
     for key in keys:
-        parts = re.split(r'[/\\]',key)
-        require(key==key.strip() and all(p not in ('','.','..') and ':' not in p for p in parts),
+        parts = key.split('/')
+        require(key==key.strip() and '\\' not in key and '\0' not in key
+                and all(p not in ('','.','..') and ':' not in p for p in parts),
                 'Unsafe relative track key')
         path=root.joinpath(*parts).resolve(strict=True)
         require(root in path.parents and path.is_file(), 'Track must remain within source root')
