@@ -9,7 +9,7 @@ from contextlib import closing
 import sqlite3
 
 from test_compare_profile_parity_evidence import fixture
-from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main, compile_runtime_policy, hash_source, source_stamp
+from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main, compile_runtime_policy, hash_source, source_stamp, bundle_policies
 
 
 class AdmissionReview(unittest.TestCase):
@@ -196,6 +196,41 @@ class AdmissionReview(unittest.TestCase):
         decision['scope_by_head']['genre'] = None
         with self.assertRaisesRegex(ValueError, 'both genre and moodtheme'):
             compile_runtime_policy(self.review, self.write(decision), *self.inputs)
+
+    def test_bundle_preserves_independent_policy_bytes_and_requires_common_target(self):
+        p = compile_runtime_policy(self.review, self.write(self.approved()), *self.inputs)
+        q = copy.deepcopy(p)
+        q['source']['identity']['executable_sha256'] = '8' * 64
+        q['target']['sha256'] = '9' * 64
+        first, second = self.root / 'one.json', self.root / 'two.json'
+        def write(path, policy):
+            raw = json.dumps(policy, ensure_ascii=False).encode('utf-8')
+            path.write_bytes(raw)
+            return hashlib.sha256(raw).hexdigest()
+        pin1, pin2 = write(first, p), write(second, q)
+        members = [(first, pin1), (second, pin2)]
+        bundle = bundle_policies(members)
+        self.assertEqual(bundle['schema'], 'essentia-runtime-admission-bundle-v1')
+        for (path, pin), embedded in zip(members, bundle['policies']):
+            self.assertEqual(embedded['json'].encode('utf-8'), path.read_bytes())
+            self.assertEqual(embedded['sha256'], pin)
+        out = self.root / 'bundle.json'
+        args = ['bundle', '--member', str(first), pin1, '--member', str(second), pin2,
+                '--source-root', str(self.music), '--output', str(out)]
+        self.assertEqual(main(args), 0)
+        self.assertEqual(json.loads(out.read_text(encoding='utf-8')), bundle)
+        self.assertEqual(main(args), 1)
+        with self.assertRaisesRegex(ValueError, 'trusted SHA-256 mismatch'):
+            bundle_policies([(first, pin1), (second, '0'*64)])
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            bundle_policies([(first, pin1), (first, pin1)])
+        q['target']['identity']['executable_sha256'] = '7'*64
+        with self.assertRaisesRegex(ValueError, 'same exact target'):
+            bundle_policies([(first, pin1), (second, write(second, q))])
+        q = copy.deepcopy(p)
+        q['review_sha256'] = '6'*64
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            bundle_policies([(first, pin1), (second, write(second, q))])
 
     def test_cli_writes_new_pending_template_only_outside_audio_root(self):
         args = ['prepare', '--baseline', str(self.baseline), '--candidate', str(self.candidate),

@@ -720,6 +720,7 @@ struct ImprovementSummary {
 #[derive(Debug,Serialize)]
 struct AdmissionSummary {
     policy_sha256:String,
+    member_policy_sha256s:Vec<String>,
     admitted_tracks:usize,
     withheld_tracks:usize,
 }
@@ -1366,7 +1367,7 @@ fn scan_profile_gate(conn:&Connection,profiles:&[Profile],options:&ScanOptions<'
 }
 
 fn admission_summary(admission:Option<&crate::semantic_admission::Admission>)->Option<AdmissionSummary>{
-    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),admitted_tracks:0,withheld_tracks:0})
+    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),member_policy_sha256s:p.member_pins(),admitted_tracks:0,withheld_tracks:0})
 }
 
 fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,

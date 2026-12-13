@@ -20,6 +20,8 @@ SCHEMA = 'essentia-profile-admission-review-v1'
 OBSERVED = 'observed-content-only'
 ORDINARY = 'ordinary-clean-2048'
 MAX_REVIEW_BYTES = 4 * 1024 * 1024
+MAX_BUNDLE_BYTES = 32 * 1024 * 1024
+MAX_POLICIES = 16
 MAX_AUDIO_BYTES = 16 * 1024**3
 PATCH_LIMIT = 2048
 PREFIX = 'experimental-essentia-cpp-dsp-v1-decoder-guard-'
@@ -264,13 +266,42 @@ def compile_runtime_policy(review, expected_sha256, baseline, candidate, manifes
                 observed_content=facts['observed_content'])
 
 
+def bundle_policies(members):
+    """Package independently pinned policies without synthesizing approvals."""
+    require(2 <= len(members) <= MAX_POLICIES, 'Bundle requires 2 to 16 policies')
+    result, pins, sources = [], set(), set()
+    target = None
+    for path, pin in members:
+        require(valid_hash(pin), 'Independently trusted member SHA-256 required')
+        with Path(path).open('rb') as f:
+            raw = f.read(MAX_REVIEW_BYTES + 1)
+        require(0 < len(raw) <= MAX_REVIEW_BYTES and hashlib.sha256(raw).hexdigest() == pin,
+                'Member policy size or trusted SHA-256 mismatch')
+        text = raw.decode('utf-8')
+        p = json.loads(text, object_pairs_hook=unique_pairs,
+                       parse_constant=lambda _: require(False, 'Nonfinite JSON value'))
+        require(isinstance(p, dict) and p.get('schema') == 'essentia-runtime-admission-policy-v1'
+                and p.get('direction') == 'baseline-to-candidate',
+                'Bundle members must be compiled directional v1 policies')
+        source = digest(p['source']['identity'])
+        current = (p['target']['identity'], p['target']['profiles'])
+        require(target is None or target == current, 'All policies must bind the same exact target')
+        require(pin not in pins and source not in sources, 'Duplicate member policy or source identity')
+        target = current
+        pins.add(pin)
+        sources.add(source)
+        result.append(dict(sha256=pin, json=text))
+    return dict(schema='essentia-runtime-admission-bundle-v1', policies=result)
+
+
 def write_policy(path, policy, source_root):
     root = source_root.resolve(strict=True)
     parent = path.parent.resolve(strict=True)
     require(parent != root and root not in parent.parents,
             'Keep runtime policy outside source audio root')
     raw = (json.dumps(policy, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
-    require(len(raw) <= MAX_REVIEW_BYTES, 'Runtime policy exceeds size bound')
+    limit = MAX_BUNDLE_BYTES if policy['schema'] == 'essentia-runtime-admission-bundle-v1' else MAX_REVIEW_BYTES
+    require(len(raw) <= limit, 'Runtime policy exceeds size bound')
     with path.open('xb') as f:
         f.write(raw)
     return hashlib.sha256(raw).hexdigest()
@@ -291,9 +322,20 @@ def main(argv=None):
             p.add_argument('--policy-output', type=Path, help='Compile a new private pinned runtime policy after verification')
             p.add_argument('--expected-review-sha256', required=True,
                            help='Independently authorized exact review file SHA-256')
+    b = sub.add_parser('bundle', help='Package independently trusted compiled policies')
+    b.add_argument('--member', nargs=2, action='append', required=True, metavar=('PATH', 'SHA256'))
+    b.add_argument('--output', type=Path, required=True)
+    b.add_argument('--source-root', type=Path, required=True)
     args = parser.parse_args(argv)
-    inputs = (args.baseline, args.candidate, args.manifest, args.source_root)
     try:
+        if args.command == 'bundle':
+            policy = bundle_policies(args.member)
+            pin = write_policy(args.output, policy, args.source_root)
+            print(json.dumps(dict(status='RUNTIME_POLICY_BUNDLE_COMPILED', policy_sha256=pin,
+                                  member_policy_sha256s=[p['sha256'] for p in policy['policies']],
+                                  admission_granted=False, runtime_activation=False), indent=2))
+            return 0
+        inputs = (args.baseline, args.candidate, args.manifest, args.source_root)
         if args.command == 'prepare':
             root = args.source_root.resolve(strict=True)
             parent = args.output.parent.resolve(strict=True)
