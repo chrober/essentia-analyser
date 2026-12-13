@@ -154,7 +154,7 @@ enum Action {
         #[arg(long, requires = "source_root", conflicts_with_all = ["bliss_db", "tracks_file", "exclude", "only_track", "reanalyse"])]
         reconcile_moved: bool,
         /// Explicit reviewed directional runtime policy (private JSON, opt-in).
-        #[arg(long, requires_all = ["admission_policy_sha256", "source_root"], conflicts_with_all = ["bliss_db", "library_root", "reanalyse", "allow_profile_migration", "embedding_dir", "reconcile_moved", "remove_missing"])]
+        #[arg(long, requires_all = ["admission_policy_sha256", "source_root"], conflicts_with_all = ["bliss_db", "library_root", "reanalyse", "allow_profile_migration", "embedding_dir"])]
         admission_policy: Option<PathBuf>,
         /// Independently trusted SHA-256 of the compiled runtime policy.
         #[arg(long, requires = "admission_policy")]
@@ -768,17 +768,17 @@ mod manifest_cli_tests {
     }
 
     #[test]
-    fn runtime_admission_requires_policy_and_pin_and_separate_maintenance() {
+    fn runtime_admission_requires_policy_and_pin_and_unrestricted_maintenance() {
         let base=["essentia-analyser","scan-features","--source-root","music","--db","features.db"];
         assert!(matches!(Cli::try_parse_from(base).unwrap().action,Action::ScanFeatures{admission_policy:None,..}));
         let mut args=base.to_vec();args.extend(["--admission-policy","policy.json"]);
         assert!(Cli::try_parse_from(&args).is_err());
         args.extend(["--admission-policy-sha256","hash","--dry-run"]);
         assert!(matches!(Cli::try_parse_from(&args).unwrap().action,Action::ScanFeatures{admission_policy:Some(_),dry_run:true,..}));
-        for flag in ["--reconcile-moved","--remove-missing"] {
-            let mut conflict=args.clone();conflict.push(flag);
-            assert!(Cli::try_parse_from(&conflict).is_err());
-        }
+        let mut combined=args.clone();combined.extend(["--reconcile-moved","--remove-missing"]);
+        assert!(Cli::try_parse_from(&combined).is_ok());
+        let mut restricted=combined.clone();restricted.extend(["--tracks-file","tracks.txt"]);
+        assert!(Cli::try_parse_from(&restricted).is_err());
         let mut conflict=args.clone();conflict.extend(["--reanalyse","all"]);
         assert!(Cli::try_parse_from(&conflict).is_err());
     }

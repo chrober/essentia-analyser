@@ -199,7 +199,8 @@ impl SingleAdmission {
     /// Called only after path/stat checks. Normal exact-current tracks and new
     /// paths continue down the ordinary scanner path; foreign-key tracks are
     /// never scheduled for replacement by this policy.
-    fn evaluate(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64))->Result<Decision>{
+    fn evaluate(&self,conn:&Connection,track:&str,state:(i64,i64),destination:Option<&str>,
+        verify:&impl Fn(&str)->Result<bool>)->Result<Decision>{
         let source=&self.policy.source;
         let mut member=None;
         let mut attempt=None;
@@ -236,8 +237,8 @@ impl SingleAdmission {
             }
             // Do not conceal a later failed observation for this current path.
             let later_failure:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM analysis_attempts
-                WHERE track_file=?1 AND attempt_id>?2 AND outcome<>'success')",
-                params![track,row.attempt],|r|r.get(0))?;
+                WHERE (track_file=?1 OR track_file=?3) AND attempt_id>?2 AND outcome<>'success')",
+                params![track,row.attempt,destination],|r|r.get(0))?;
             if later_failure{return Ok(Decision::Withheld)}
             let Some(m)=row.member(state.0,&source.identity.decoder_policy)? else{return Ok(Decision::Withheld)};
             let approved=match self.policy.scopes[id]{
@@ -248,10 +249,7 @@ impl SingleAdmission {
             member=Some(m);attempt=Some(row.attempt);
         }
         let member=member.context("No complete producing evidence")?;
-        let proof=SourceEvidence::begin(path,Some(state))?;
-        if proof.sha256()!=member.audio_sha256{return Ok(Decision::Withheld)}
-        proof.verify_still_current(Some(state))?;
-        Ok(Decision::Admitted)
+        Ok(if verify(&member.audio_sha256)?{Decision::Admitted}else{Decision::Withheld})
     }
 }
 
@@ -329,6 +327,28 @@ impl Admission{
     }
 
     pub fn evaluate(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64))->Result<Decision>{
+        self.evaluate_with(conn,track,state,None,&|hash|{
+            let proof=SourceEvidence::begin(path,Some(state))?;
+            if proof.sha256()!=hash{return Ok(false)}
+            proof.verify_still_current(Some(state))?;
+            Ok(true)
+        })
+    }
+
+    /// Relocation proves the old stored identity using the new file's exact
+    /// bytes, not its timestamp. Do not mask later failures at either path.
+    pub(crate) fn evaluate_relocation(&self,conn:&Connection,old:&str,stored_state:(i64,i64),
+        new:&str,new_state:(i64,i64),proof:&SourceEvidence)->Result<Decision>{
+        if stored_state.0!=new_state.0{return Ok(Decision::Withheld)}
+        self.evaluate_with(conn,old,stored_state,Some(new),&|hash|{
+            if proof.sha256()!=hash{return Ok(false)}
+            proof.verify_still_current(Some(new_state))?;
+            Ok(true)
+        })
+    }
+
+    fn evaluate_with(&self,conn:&Connection,track:&str,state:(i64,i64),destination:Option<&str>,
+        verify:&impl Fn(&str)->Result<bool>)->Result<Decision>{
         let target=&self.policies[0].policy.target.identity.keys;
         let mut stmt=conn.prepare_cached("SELECT model_id,model_key FROM feature_tracks
             WHERE track_file=?1 AND model_id IN ('genre','moodtheme')")?;
@@ -342,7 +362,7 @@ impl Admission{
         // Policies sharing keys but differing in producing executable/recipe
         // are independently evaluated against the actual producing run.
         for p in &self.policies{
-            if p.policy.source.identity.keys==keys&&p.evaluate(conn,track,path,state)?==Decision::Admitted{
+            if p.policy.source.identity.keys==keys&&p.evaluate(conn,track,state,destination,verify)?==Decision::Admitted{
                 return Ok(Decision::Admitted)
             }
         }
