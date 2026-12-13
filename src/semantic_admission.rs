@@ -9,6 +9,8 @@ use std::{collections::{BTreeMap,BTreeSet}, fs::File, io::Read, path::Path};
 use crate::{profile_identity::{Recipe,PIPELINE_REVISION},source_guard::SourceEvidence};
 
 const MAX_POLICY_BYTES:u64=4*1024*1024;
+const MAX_BUNDLE_BYTES:u64=32*1024*1024;
+const MAX_POLICIES:usize=16;
 const HEADS:[(&str,&str,usize);2]=[("genre","genre",87),("moodtheme","mood_theme",56)];
 const WORKER:&str="essentia_cpp_worker_binary_sha256";
 const DEPLOYMENT:&str="essentia_cpp_native_deployment_manifest_sha256";
@@ -118,20 +120,32 @@ struct Policy{
     schema:String,direction:String,review_sha256:String,evidence_sha256:String,
     source:Side,target:Side,scopes:BTreeMap<String,Scope>,observed_content:Vec<Member>,
 }
+#[derive(Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbeddedPolicy{sha256:String,json:String}
+
+#[derive(Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyBundle{schema:String,policies:Vec<EmbeddedPolicy>}
+
 #[derive(Debug)]
-pub struct Admission{policy:Policy,pub policy_sha256:String}
+struct SingleAdmission{policy:Policy,policy_sha256:String}
+
+#[derive(Debug)]
+pub struct Admission{
+    policies:Vec<SingleAdmission>,
+    pub policy_sha256:String,
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Decision{NotApplicable,Admitted,Withheld}
 
-impl Admission {
-    pub fn load(path:&Path,pin:&str)->Result<Self>{
+impl SingleAdmission {
+    fn parse(bytes:&[u8],pin:&str)->Result<Self>{
         if !valid_hash(pin){bail!("Independently trusted lowercase policy SHA-256 required")}
-        let mut bytes=Vec::new();
-        File::open(path)?.take(MAX_POLICY_BYTES+1).read_to_end(&mut bytes)?;
-        if bytes.is_empty()||bytes.len() as u64>MAX_POLICY_BYTES||hash(&bytes)!=pin{
+        if bytes.is_empty()||bytes.len() as u64>MAX_POLICY_BYTES||hash(bytes)!=pin{
             bail!("Runtime policy size or trusted SHA-256 mismatch")
         }
-        let policy:Policy=serde_json::from_slice(&bytes).context("Invalid runtime policy")?;
+        let policy:Policy=serde_json::from_slice(bytes).context("Invalid runtime policy")?;
         let result=Self{policy,policy_sha256:pin.to_owned()};
         result.validate()?;
         Ok(result)
@@ -182,40 +196,11 @@ impl Admission {
         Ok(())
     }
 
-    /// The global gate permits only the explicitly reviewed source and target
-    /// fingerprints for the two requested heads. No arbitrary mixed profile
-    /// database, even if a different profile shares a semantic family.
-    pub fn check_db(&self,conn:&Connection)->Result<()>{
-        let version:i64=conn.pragma_query_value(None,"user_version",|r|r.get(0))?;
-        if version!=crate::storage::SCHEMA_VERSION{bail!("Runtime admission requires migrated schema v4")}
-        for (id,_,_) in HEADS {
-            let mut stmt=conn.prepare("SELECT DISTINCT model_key FROM feature_tracks WHERE model_id=?1")?;
-            let keys=stmt.query_map([id],|r|r.get::<_,String>(0))?;
-            for key in keys {
-                let key=key?;
-                let expected=if key==self.policy.source.identity.keys[id]{&self.policy.source.profiles[id]}
-                    else if key==self.policy.target.identity.keys[id]{&self.policy.target.profiles[id]}
-                    else{bail!("Database contains a fingerprint outside the reviewed directional pair: {id}")};
-                let stored=read_model(conn,&key)?;
-                if &stored!=expected||stored.key()?!=key{bail!("Stored model metadata differs from reviewed identity")}
-            }
-        }
-        Ok(())
-    }
-
     /// Called only after path/stat checks. Normal exact-current tracks and new
     /// paths continue down the ordinary scanner path; foreign-key tracks are
     /// never scheduled for replacement by this policy.
-    pub fn evaluate(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64))->Result<Decision>{
-        let target=&self.policy.target.identity.keys;
+    fn evaluate(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64))->Result<Decision>{
         let source=&self.policy.source;
-        let foreign:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM feature_tracks WHERE track_file=?1 AND
-            ((model_id='genre' AND model_key<>?2) OR (model_id='moodtheme' AND model_key<>?3)))",
-            params![track,target["genre"],target["moodtheme"]],|r|r.get(0))?;
-        if !foreign{return Ok(Decision::NotApplicable)}
-        if !crate::track_reconciliation::verified_links(conn,track,&["genre","moodtheme"])?{
-            return Ok(Decision::Withheld)
-        }
         let mut member=None;
         let mut attempt=None;
         for (id,cap,dims) in HEADS {
@@ -267,6 +252,101 @@ impl Admission {
         if proof.sha256()!=member.audio_sha256{return Ok(Decision::Withheld)}
         proof.verify_still_current(Some(state))?;
         Ok(Decision::Admitted)
+    }
+}
+
+impl Admission{
+    /// One independently pinned file, or a pinned bundle containing the exact
+    /// bytes and independent pins of each previously reviewed policy.
+    pub fn load(path:&Path,pin:&str)->Result<Self>{
+        if !valid_hash(pin){bail!("Independently trusted lowercase policy SHA-256 required")}
+        let mut bytes=Vec::new();
+        File::open(path)?.take(MAX_BUNDLE_BYTES+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len() as u64>MAX_BUNDLE_BYTES||hash(&bytes)!=pin{
+            bail!("Runtime policy size or trusted SHA-256 mismatch")
+        }
+        let header:serde_json::Value=serde_json::from_slice(&bytes)?;
+        let policies=match header["schema"].as_str(){
+            Some("essentia-runtime-admission-policy-v1")=>vec![SingleAdmission::parse(&bytes,pin)?],
+            Some("essentia-runtime-admission-bundle-v1")=>{
+                let bundle:PolicyBundle=serde_json::from_slice(&bytes)?;
+                if bundle.schema!="essentia-runtime-admission-bundle-v1"
+                    || !(2..=MAX_POLICIES).contains(&bundle.policies.len()){
+                    bail!("Invalid runtime admission bundle size or schema")
+                }
+                bundle.policies.into_iter().map(|p|SingleAdmission::parse(p.json.as_bytes(),&p.sha256))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            _=>bail!("Unsupported runtime admission policy schema"),
+        };
+        let target=&policies[0].policy.target;
+        let mut pins=BTreeSet::new();
+        for (index,member) in policies.iter().enumerate(){
+            let p=&member.policy;
+            // DB digests may differ for separate validation cohorts. The
+            // actual target implementation and recipe must be identical.
+            if p.target.identity!=target.identity||p.target.profiles!=target.profiles{
+                bail!("All admission policies must bind the same exact target")
+            }
+            if !pins.insert(&member.policy_sha256)
+                || policies[..index].iter().any(|other|other.policy.source.identity==p.source.identity){
+                bail!("Duplicate source identity or policy in admission bundle")
+            }
+        }
+        Ok(Self{policies,policy_sha256:pin.to_owned()})
+    }
+
+    pub fn member_pins(&self)->Vec<String>{
+        self.policies.iter().map(|p|p.policy_sha256.clone()).collect()
+    }
+
+    pub fn check_target(&self,recipe:&Recipe,backend:&crate::essentia_worker::BackendChoice,exe_hash:&str)->Result<()>{
+        for p in &self.policies{p.check_target(recipe,backend,exe_hash)?}
+        Ok(())
+    }
+
+    /// The database gate accepts the union of explicitly reviewed exact
+    /// head keys. Per-track admission is stricter: one whole policy must
+    /// cover both heads and their single producing attempt.
+    pub fn check_db(&self,conn:&Connection)->Result<()>{
+        let version:i64=conn.pragma_query_value(None,"user_version",|r|r.get(0))?;
+        if version!=crate::storage::SCHEMA_VERSION{bail!("Runtime admission requires migrated schema v4")}
+        for (id,_,_) in HEADS{
+            let mut stmt=conn.prepare("SELECT DISTINCT model_key FROM feature_tracks WHERE model_id=?1")?;
+            let keys=stmt.query_map([id],|r|r.get::<_,String>(0))?;
+            for key in keys{
+                let key=key?;
+                let stored=read_model(conn,&key)?;
+                let matching=self.policies.iter().flat_map(|p|[&p.policy.source,&p.policy.target])
+                    .filter(|side|side.identity.keys[id]==key).collect::<Vec<_>>();
+                if matching.is_empty(){bail!("Database contains a fingerprint outside the reviewed directional policies: {id}")}
+                if stored.key()?!=key||matching.iter().any(|side|side.profiles[id]!=stored){
+                    bail!("Stored model metadata differs from reviewed identity")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn evaluate(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64))->Result<Decision>{
+        let target=&self.policies[0].policy.target.identity.keys;
+        let mut stmt=conn.prepare_cached("SELECT model_id,model_key FROM feature_tracks
+            WHERE track_file=?1 AND model_id IN ('genre','moodtheme')")?;
+        let keys=stmt.query_map([track],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_,_>>>()?;
+        if keys.iter().all(|(id,key)|target.get(id)==Some(key)){return Ok(Decision::NotApplicable)}
+        if !exact_heads(&keys)||!crate::track_reconciliation::verified_links(conn,track,&["genre","moodtheme"])?{
+            return Ok(Decision::Withheld)
+        }
+        // Never join scopes across policies, heads or intermediary profiles.
+        // Policies sharing keys but differing in producing executable/recipe
+        // are independently evaluated against the actual producing run.
+        for p in &self.policies{
+            if p.policy.source.identity.keys==keys&&p.evaluate(conn,track,path,state)?==Decision::Admitted{
+                return Ok(Decision::Admitted)
+            }
+        }
+        Ok(Decision::Withheld)
     }
 }
 
