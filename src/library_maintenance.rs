@@ -11,6 +11,7 @@ pub struct Options<'a> {
     pub reconcile_moved:bool,
     pub remove_missing:bool,
     pub dry_run:bool,
+    pub admission:Option<&'a crate::semantic_admission::Admission>,
 }
 
 pub fn prepare(conn:Option<&mut Connection>,options:Options<'_>,tracks:&[String],
@@ -23,7 +24,7 @@ pub fn prepare(conn:Option<&mut Connection>,options:Options<'_>,tracks:&[String]
     };
     let moved=if options.reconcile_moved {
         let root=options.source_root.context("Reconciliation requires --source-root")?;
-        Some(track_reconciliation::reconcile(db,root,tracks,requested,run_id,progress,current)?)
+        Some(track_reconciliation::reconcile(db,root,tracks,requested,run_id,progress,options.admission,current)?)
     }else{None};
     let cleanup=if options.remove_missing {
         let root=options.source_root.context("Missing cleanup requires --source-root")?;

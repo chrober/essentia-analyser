@@ -36,10 +36,16 @@ pub struct MoveReport {
     pub matched_tracks: usize,
     pub matched_feature_rows: usize,
     pub moved_tracks: usize,
+    pub admitted_matches: usize,
+    pub withheld_admission_matches: usize,
     pub ambiguous_hash_groups: usize,
     pub retained_unverified_tracks: usize,
     #[serde(skip)]
     pub planned: BTreeMap<String,(i64,i64)>,
+    #[serde(skip)]
+    pub planned_admitted: BTreeSet<String>,
+    #[serde(skip)]
+    pub withheld_destinations: BTreeSet<String>,
     #[serde(skip)]
     pub protected: BTreeSet<String>,
 }
@@ -199,7 +205,7 @@ fn move_rows(conn:&Connection,run:i64,old:&str,new:&str,heads:&[Head],state:(i64
 struct Candidate { key:String, state:(i64,i64), proof:SourceEvidence }
 
 fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String,String>,
-    run:Option<i64>,progress:&mut ScanProgress,
+    run:Option<i64>,progress:&mut ScanProgress,admission:Option<&crate::semantic_admission::Admission>,
     current:impl Fn(&Connection,&str,(i64,i64))->Result<bool>)->Result<MoveReport> {
     let mut report=MoveReport::default();
     if conn.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?<3 {return Ok(report)}
@@ -262,15 +268,30 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
         let exact:BTreeMap<String,String>=heads.iter().map(|h|(h.id.clone(),h.key.clone())).collect();
         let same=heads.iter().all(|h|h.hash==hash && h.size==Some(candidate.state.0)
             && h.modified==heads[0].modified);
-        let mut valid=exact==*requested && same && heads[0].modified.is_some()
-            && clean_side_records(conn,old_key)?;
+        let mut valid=same && heads[0].modified.is_some() && clean_side_records(conn,old_key)?;
+        let mut admitted=false;
         if valid {
-            valid=current(conn,old_key,(candidate.state.0,heads[0].modified.unwrap()))?;
+            let stored=(candidate.state.0,heads[0].modified.unwrap());
             for h in heads {valid &= prior(conn,old_key,h)?.is_some();}
+            if valid && exact==*requested{
+                valid=current(conn,old_key,stored)?;
+            }else if valid && exact.keys().eq(requested.keys()){
+                admitted=if let Some(policy)=admission{
+                    policy.evaluate_relocation(conn,old_key,stored,&candidate.key,candidate.state,&candidate.proof)?
+                        ==crate::semantic_admission::Decision::Admitted
+                }else{false};
+                valid=admitted;
+            }else{valid=false}
         }
         if !valid {
             report.protected.insert(old_key.clone());
             report.retained_unverified_tracks+=1;
+            // Do not silently replace an unresolved older-profile relocation
+            // by analysing its destination as a new independent identity.
+            if admission.is_some() && exact!=*requested{
+                report.withheld_admission_matches+=1;
+                report.withheld_destinations.insert(candidate.key.clone());
+            }
             continue;
         }
         if !missing_cleanup::confirmed_missing(&root_real,old_key)? {
@@ -287,6 +308,10 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
         report.matched_tracks+=1;
         report.matched_feature_rows+=heads.len();
         report.planned.insert(candidate.key.clone(),candidate.state);
+        if admitted{
+            report.admitted_matches+=1;
+            report.planned_admitted.insert(candidate.key.clone());
+        }
         report.protected.insert(old_key.clone());
         progress.detail(format_args!("RECONCILE {old_key} -> {}",candidate.key));
         matched_sources.push((old_key.clone(),candidate));
@@ -307,10 +332,10 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
 }
 
 pub fn reconcile(conn:&mut Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String,String>,
-    run:Option<i64>,progress:&mut ScanProgress,
+    run:Option<i64>,progress:&mut ScanProgress,admission:Option<&crate::semantic_admission::Admission>,
     current:impl Fn(&Connection,&str,(i64,i64))->Result<bool>)->Result<MoveReport> {
     let tx=conn.transaction_with_behavior(if run.is_some(){TransactionBehavior::Immediate}else{TransactionBehavior::Deferred})?;
-    let report=inner(&tx,root,tracks,requested,run,progress,current)?;
+    let report=inner(&tx,root,tracks,requested,run,progress,admission,current)?;
     progress.check_cancel()?;
     if run.is_some(){tx.commit()?}else{tx.rollback()?}
     progress.message(format_args!("RECONCILE: {} exact matches ({} feature rows); {} moved; {} ambiguous groups; {} candidate files hashed",

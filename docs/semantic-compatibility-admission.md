@@ -206,10 +206,37 @@ The scanner requires schema v4, a source-root scan (filesystem or manifest),
 and both exact requested heads. It rejects unrelated stored fingerprints,
 mismatched stored model metadata, wrong target executable/recipe/native
 deployment/platform, invalid policy schema, digest or scope. The policy
-cannot be combined with explicit reanalysis, embeddings, Bliss-mapped keys,
-move reconciliation or missing cleanup in v1. This keeps maintenance and
-replacement authorization independent until their combined semantics are
-tested. The exact gate is unchanged without a policy.
+cannot be combined with explicit reanalysis, embeddings or Bliss-mapped keys.
+The exact gate is unchanged without a policy.
+
+### Combined filesystem maintenance
+
+On an unrestricted filesystem scan, both maintenance flags can be combined
+with an independently pinned policy or bundle:
+
+    --reconcile-moved --remove-missing --admission-policy runtime-bundle.json --admission-policy-sha256 <trusted-pin> --dry-run
+
+Discovery and the global profile gate run first. Move reconciliation uses
+the existing one-to-one exact-byte match and original producing-attempt
+chain. For an older-profile match, one complete direct policy must admit
+both original heads, using their stored source stat and the independently
+hashed destination bytes; a changed destination timestamp is allowed.
+Later failed observations at either identity block admission. No producing
+key, scores or original attempt is rewritten. The relocation chain records
+the new identity and stat. Dry-run counts such moves as admitted without
+writing the database; a writable scan rechecks admission at the new path.
+
+An exact hash match that fails older-profile qualification retains the old
+identity and withholds its destination from inference in that invocation.
+The protected old identity is not deleted by the subsequent cleanup.
+Ambiguous hash groups retain the existing reconciliation behavior. Confirmed
+missing identities without a protected match may be removed by explicit
+cleanup. The move report adds admitted_matches and withheld_admission_matches.
+Protection is scoped to the current combined operation, not a durable
+tombstone. Move and cleanup transactions remain separate. Use a stable
+root and one writer; previews are not filesystem snapshots. Manifest,
+exclusion, single-track and mapped-catalogue maintenance restrictions
+remain unchanged. Explicit reanalysis stays separate.
 
 For each track with a reviewed source key, both requested heads must
 belong to the same successful producing attempt, with valid direct or
