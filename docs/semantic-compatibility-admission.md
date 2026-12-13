@@ -269,3 +269,41 @@ positive explicit per-head review, pending/rejected decisions, re-pinned
 tampering, wrong trust pin, same-size audio mutation, reverse transition,
 score drift, unknown preprocessing, all-warned evidence, and read-only
 input equality. Fixture tests verify the contract, not actual audio parity.
+
+
+## Historical guarded-buffered recipe evidence (explicit opt-in)
+
+Older scanner builds recorded `model_profiles` (including actual classifier
+label order), exact keys, native hashes, threads, guarded preprocessing and
+platform before the `analysis_recipe` digest was introduced. A closed,
+independently pinned library can be inspected with:
+
+    python scripts/prepare_historical_recipe_evidence.py --db <closed-library> --expected-db-sha256 <pin> --scanner <original-executable> --expected-executable-sha256 <pin> --source-commit <reviewed-source-revision> --output <new-private-file>
+
+This produces unsigned historical evidence containing the source revision
+assertion, library and executable hashes, and exact UTF-8 SHA-256 digests of
+the original recorded settings strings for up to 64 producing run settings.
+It verifies the historical buffered contract against the stored model
+identities; one reconstructed recipe is required. No historical run, feature,
+or source file is modified. The source revision assertion does **not** prove
+that a particular executable was built from that revision; the reviewer must
+independently establish that association and review the implementation
+semantics (guarded buffered EffNet, per-patch sigmoid mean, no improvements).
+No approval is implied by preparation.
+
+For a bounded historical cohort preserving the exact original run settings,
+supply `--historical-baseline <file> --historical-baseline-sha256 <trusted-pin>`
+to the parity comparator and to both review prepare and verify. The
+comparator reconstructs the recipe from original recorded label order and
+settings, not from sorted labels or current defaults. Only absent recipes,
+never malformed or contradictory contemporaneous recipes, are supported.
+The complete historical evidence is included in the review binding and
+compiled directional source side. A normal target must have a contemporaneous
+recipe. Runtime checks require the exact original executable, original
+settings digest, exact profile metadata and label order in addition to
+all existing per-track provenance, byte-hash and scope checks. No unlinked
+features can be admitted this way. Existing v1 nonhistorical policies
+retain their original behavior. A later source or settings change requires
+new evidence and review; no automatic extrapolation or retroactive database
+backfill. Cohort construction, independent parity and explicit review are
+still required before a historical policy can be used.

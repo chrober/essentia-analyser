@@ -9,6 +9,8 @@ from contextlib import closing
 import sqlite3
 
 from test_compare_profile_parity_evidence import fixture
+from compare_profile_parity_evidence import file_hash, load_historical, HISTORICAL_SCHEMA
+from prepare_historical_recipe_evidence import prepare_evidence
 from review_profile_admission import prepare, verify, OBSERVED, ORDINARY, main, compile_runtime_policy, hash_source, source_stamp, bundle_policies
 
 
@@ -50,6 +52,47 @@ class AdmissionReview(unittest.TestCase):
 
     def check(self, decision):
         return verify(self.review, self.write(decision), *self.inputs)
+
+    def test_historical_review_requires_original_raw_run_and_explicit_pins(self):
+        self.baseline.unlink()
+        self.candidate.unlink()
+        fixture(self.baseline, review_sources=self.audio, historical=True)
+        fixture(self.candidate, True, review_sources=self.audio, historical=True)
+        scanner = self.root / 'old.exe'
+        scanner.write_bytes(b'old scanner fixture')
+        exe = file_hash(scanner)
+        with closing(sqlite3.connect(self.baseline)) as c, c:
+            c.execute('UPDATE analysis_runs SET executable_sha256=?', (exe,))
+        pin = file_hash(self.baseline)
+        before = self.baseline.read_bytes()
+        historical = prepare_evidence(self.baseline, pin, scanner, exe, 'a'*40)
+        self.assertEqual(historical['schema'], HISTORICAL_SCHEMA)
+        self.assertEqual(len(historical['run_settings_sha256']), 1)
+        self.assertEqual(self.baseline.read_bytes(), before)
+        with self.assertRaisesRegex(ValueError, 'Library SHA-256 mismatch'):
+            prepare_evidence(self.baseline, '0'*64, scanner, exe, 'a'*40)
+        with self.assertRaisesRegex(ValueError, 'Missing/invalid original recipe'):
+            prepare(*self.inputs)
+        path = self.root / 'historical.json'
+        path.write_text(json.dumps(historical), encoding='utf-8')
+        self.assertEqual(load_historical(path, file_hash(path)), historical)
+        with self.assertRaises(ValueError):
+            load_historical(path, '0'*64)
+        decision = prepare(*self.inputs, historical)
+        decision.update(decision='approved', reviewer='Synthetic test only',
+                        rationale='Explicit test historical contract',
+                        limitations='No production admission')
+        decision['scope_by_head'] = {h: dict(kind=ORDINARY, rationale='Fixture only')
+                                     for h in ('genre', 'moodtheme')}
+        review_pin = self.write(decision)
+        policy = compile_runtime_policy(self.review, review_pin, *self.inputs, historical)
+        self.assertEqual(policy['source']['historical'], historical)
+        self.assertNotIn('historical', policy['target'])
+        self.assertEqual(before, self.baseline.read_bytes())
+        with closing(sqlite3.connect(self.baseline)) as c, c:
+            c.execute("UPDATE analysis_runs SET settings_json=settings_json || ' '")
+        with self.assertRaisesRegex(ValueError, 'Historical run is not bound'):
+            compile_runtime_policy(self.review, review_pin, *self.inputs, historical)
 
     def test_explicit_review_binds_exact_pair_and_preserves_every_input(self):
         inputs = [self.baseline, self.candidate, self.manifest, *self.music.iterdir()]

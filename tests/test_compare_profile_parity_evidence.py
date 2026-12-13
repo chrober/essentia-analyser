@@ -13,7 +13,7 @@ from compare_profile_parity_evidence import compare, digest, HEADS, PIPELINE, NA
 
 
 # Use actual table/column names and v3 run recipe layout; no production data.
-def fixture(path, candidate=False, drift=None, review_sources=None, all_warned=False):
+def fixture(path, candidate=False, drift=None, review_sources=None, all_warned=False, historical=False):
     with closing(sqlite3.connect(path)) as c, c:
         c.executescript('''
         PRAGMA user_version=3;
@@ -38,6 +38,7 @@ def fixture(path, candidate=False, drift=None, review_sources=None, all_warned=F
         pre='experimental-streaming' if candidate else 'experimental-buffered'
         if review_sources is not None:
             pre='experimental-essentia-cpp-dsp-v1-decoder-guard-accept-' + ('patch-stream-v1-unvalidated' if candidate else 'v1-unvalidated')
+        aggregation = 'arithmetic_mean_of_per_patch_sigmoid_scores' if historical else 'mean'
         order,keys={},{}
         for head,(_,dims) in HEADS.items():
             labels=sorted(['label-'+str(i) for i in range(dims-1)]+['Äther'])
@@ -47,11 +48,11 @@ def fixture(path, candidate=False, drift=None, review_sources=None, all_warned=F
             hashes={'encoder.onnx':'e'*64,head+'.onnx': 'f'*64 if drift!='model' else '0'*64,
                     'essentia_cpp_worker_binary_sha256':worker,
                     'essentia_cpp_native_deployment_manifest_sha256':deployment}
-            fields=['encoder.onnx',head+'.onnx',hashes,pre,'mean',labels,False]
+            fields=['encoder.onnx',head+'.onnx',hashes,pre,aggregation,labels,False]
             key=digest(fields)
             keys[head]=key
             c.execute('INSERT INTO feature_models VALUES (?,?,?,?,?,?,?,?)',
-                      (key,fields[0],fields[1],json.dumps(hashes),pre,'mean',json.dumps(labels),0))
+                      (key,fields[0],fields[1],json.dumps(hashes),pre,aggregation,json.dumps(labels),0))
         threads=2 if drift=='threads' else 1
         improvements=['native-patch-streaming-v1'] if candidate else []
         recipe=dict(recipe_version=1,pipeline_revision=PIPELINE,exact_model_keys=keys,
@@ -62,6 +63,17 @@ def fixture(path, candidate=False, drift=None, review_sources=None, all_warned=F
         settings=dict(analysis_recipe=recipe,preprocessing_version=pre,decoder_warning_policy='accept',
                       native_worker_sha256=worker,native_deployment_sha256=deployment,threads=threads,
                       os='windows',arch='x86_64')
+        if historical and not candidate:
+            del settings['analysis_recipe']
+            settings['model_profiles'] = [
+                dict(model_id=head, model_key=keys[head], embedding_model='encoder.onnx',
+                     classification_model=head+'.onnx',
+                     models_sha256=json.loads(c.execute(
+                         'SELECT models_sha256_json FROM feature_models WHERE model_key=?',
+                         (keys[head],)).fetchone()[0]),
+                     labels=order[head], aggregation=aggregation, output_type='sigmoid')
+                for head in HEADS
+            ]
         c.execute('INSERT INTO analysis_runs VALUES (1,?,?,?)',
                   (json.dumps(keys),json.dumps(settings),'1'*64 if candidate else '2'*64))
         for attempt,track in enumerate(['clean.mp3','warned.mp3'],1):
