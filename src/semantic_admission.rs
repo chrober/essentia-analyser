@@ -46,7 +46,18 @@ impl Model {
 }
 #[derive(Debug,Clone,Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
-struct Side{sha256:String,identity:Identity,profiles:BTreeMap<String,Model>}
+struct Historical {
+    schema:String,source_commit:String,library_sha256:String,executable_sha256:String,
+    run_settings_sha256:Vec<String>,
+}
+
+#[derive(Debug,Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct Side{
+    sha256:String,identity:Identity,profiles:BTreeMap<String,Model>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    historical:Option<Historical>,
+}
 impl Side {
     fn validate(&self)->Result<u8>{
         let i=&self.identity;
@@ -83,7 +94,19 @@ impl Side {
             ||self.profiles["genre"].hashes[DEPLOYMENT]!=self.profiles["moodtheme"].hashes[DEPLOYMENT]{
             bail!("Mixed reviewed native frontend")
         }
-        Ok(rank.expect("two validated heads"))
+        let rank=rank.expect("two validated heads");
+        if let Some(h)=&self.historical{
+            if rank!=0||h.schema!="essentia-historical-recipe-evidence-v1"
+                ||h.source_commit.len()!=40||!h.source_commit.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+                ||!valid_hash(&h.library_sha256)||h.executable_sha256!=i.executable_sha256
+                ||h.run_settings_sha256.is_empty()||h.run_settings_sha256.len()>64
+                ||!h.run_settings_sha256.iter().all(|v|valid_hash(v))
+                ||!h.run_settings_sha256.windows(2).all(|p|p[0]<p[1])
+                ||self.profiles.values().any(|m|m.validated||m.aggregation!="arithmetic_mean_of_per_patch_sigmoid_scores"){
+                bail!("Invalid reviewed historical buffered recipe evidence")
+            }
+        }
+        Ok(rank)
     }
 
     fn matches_run(&self,exe:&str,keys_json:&str,settings_json:&str)->Result<bool>{
@@ -92,17 +115,37 @@ impl Side {
         let s:serde_json::Value=serde_json::from_str(settings_json)?;
         let recipe=&s["analysis_recipe"];
         let profile=&self.profiles["genre"];
-        Ok(exe==i.executable_sha256&&keys==i.keys
-            &&recipe["recipe_version"]==1&&recipe["pipeline_revision"]==PIPELINE_REVISION
-            &&recipe["recipe_key"]==i.recipe_key
-            &&recipe["exact_model_keys"]==serde_json::to_value(&i.keys)?
-            &&recipe["inference_label_order"]==serde_json::to_value(&i.label_order)?
-            &&recipe["effective_threads"]==i.threads&&recipe["enabled_improvements"]==serde_json::to_value(&i.improvements)?
+        let common=exe==i.executable_sha256&&keys==i.keys
             &&s["threads"]==i.threads&&s["decoder_warning_policy"]==i.decoder_policy
             &&s["preprocessing_version"]==profile.preprocessing
             &&s["native_worker_sha256"]==profile.hashes[WORKER]
             &&s["native_deployment_sha256"]==profile.hashes[DEPLOYMENT]
-            &&s["os"]==i.os&&s["arch"]==i.arch)
+            &&s["os"]==i.os&&s["arch"]==i.arch;
+        if !common{return Ok(false)}
+        if let Some(h)=&self.historical{
+            if s.as_object().is_none_or(|v|v.contains_key("analysis_recipe"))
+                ||!h.run_settings_sha256.contains(&hash(settings_json.as_bytes())){
+                return Ok(false)
+            }
+            let Some(entries)=s["model_profiles"].as_array() else{return Ok(false)};
+            if entries.len()!=HEADS.len(){return Ok(false)}
+            for (id,_,_) in HEADS{
+                let Some(p)=entries.iter().find(|p|p["model_id"]==id) else{return Ok(false)};
+                let m=&self.profiles[id];
+                if p["model_key"]!=i.keys[id]||p["labels"]!=serde_json::to_value(&i.label_order[id])?
+                    ||p["embedding_model"]!=m.embedding||p["classification_model"]!=m.classifier
+                    ||p["models_sha256"]!=serde_json::to_value(&m.hashes)?
+                    ||p["aggregation"]!=m.aggregation||p["output_type"]!="sigmoid"{
+                    return Ok(false)
+                }
+            }
+            return Ok(true)
+        }
+        Ok(recipe["recipe_version"]==1&&recipe["pipeline_revision"]==PIPELINE_REVISION
+            &&recipe["recipe_key"]==i.recipe_key
+            &&recipe["exact_model_keys"]==serde_json::to_value(&i.keys)?
+            &&recipe["inference_label_order"]==serde_json::to_value(&i.label_order)?
+            &&recipe["effective_threads"]==i.threads&&recipe["enabled_improvements"]==serde_json::to_value(&i.improvements)?)
     }
 }
 
@@ -158,6 +201,7 @@ impl SingleAdmission {
             ||!exact_heads(&p.scopes)||p.observed_content.is_empty()||p.observed_content.len()>512{
             bail!("Unsupported or incomplete directional runtime policy")
         }
+        if p.target.historical.is_some(){bail!("Target must have a contemporaneous recipe")}
         if p.source.validate()? > p.target.validate()?{bail!("Unsupported reverse pipeline transition")}
         let a=&p.source.identity;let b=&p.target.identity;
         if a.label_order!=b.label_order||a.threads!=b.threads||a.decoder_policy!=b.decoder_policy
@@ -429,7 +473,7 @@ mod tests{
         }
         let improvements:Vec<String>=if candidate{vec!["native-patch-streaming-v1".into()]}else{vec![]};
         let recipe_key=digest(&(1,PIPELINE_REVISION,&keys,&order,1usize,&improvements)).unwrap();
-        Side{sha256:if candidate{"e"}else{"f"}.repeat(64),profiles,identity:Identity{
+        Side{sha256:if candidate{"e"}else{"f"}.repeat(64),profiles,historical:None,identity:Identity{
             executable_sha256:exe.into(),recipe_key,keys,label_order:order,threads:1,improvements,
             decoder_policy:"accept".into(),os:std::env::consts::OS.into(),arch:std::env::consts::ARCH.into()}}
     }

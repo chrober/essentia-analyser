@@ -66,7 +66,100 @@ def model_record(row):
                        labels=labels, validated=bool(validated))
 
 
-def extract(path):
+HISTORICAL_SCHEMA = 'essentia-historical-recipe-evidence-v1'
+HISTORICAL_AGGREGATION = 'arithmetic_mean_of_per_patch_sigmoid_scores'
+HISTORICAL_PREFIX = 'experimental-essentia-cpp-dsp-v1-decoder-guard-'
+MAX_HISTORICAL_RUNS = 64
+
+
+def strict_json(text):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, 'Duplicate historical JSON field')
+            result[key] = value
+        return result
+    return json.loads(text, object_pairs_hook=pairs,
+                      parse_constant=lambda _: require(False, 'Nonfinite historical JSON'))
+
+
+def validate_historical(proof):
+    require(isinstance(proof, dict) and set(proof) == {
+        'schema', 'source_commit', 'library_sha256', 'executable_sha256', 'run_settings_sha256'},
+        'Unexpected historical evidence fields')
+    require(proof['schema'] == HISTORICAL_SCHEMA
+            and isinstance(proof['source_commit'], str)
+            and re.fullmatch('[0-9a-f]{40}', proof['source_commit']) is not None
+            and valid_hash(proof['library_sha256']) and valid_hash(proof['executable_sha256']),
+            'Invalid historical source revision/build/database identity')
+    pins = proof['run_settings_sha256']
+    require(isinstance(pins, list) and 0 < len(pins) <= MAX_HISTORICAL_RUNS
+            and all(valid_hash(pin) for pin in pins) and pins == sorted(set(pins)),
+            'Invalid historical run settings pins')
+    return proof
+
+
+def load_historical(path, pin):
+    require(path is not None and valid_hash(pin), 'Historical evidence and independently trusted SHA-256 required')
+    with path.open('rb') as f:
+        raw = f.read(65537)
+    require(0 < len(raw) <= 65536 and hashlib.sha256(raw).hexdigest() == pin,
+            'Historical evidence size or trusted SHA-256 mismatch')
+    return validate_historical(strict_json(raw.decode('utf-8')))
+
+
+def historical_recipe(settings, keys, head, model):
+    """Derive a recipe only for the explicitly reviewed legacy buffered contract.
+
+    Original model_profiles labels are in actual classifier inference order.
+    No synthesis of missing attempts, diagnostics, hashes or run settings.
+    """
+    require(isinstance(settings, dict) and 'analysis_recipe' not in settings,
+            'Historical evidence requires absent, not invalid, original recipe')
+    policy = settings.get('decoder_warning_policy')
+    require(policy in ('accept', 'reject')
+            and settings.get('preprocessing_version') == HISTORICAL_PREFIX + policy + '-v1-unvalidated'
+            and model['preprocessing'] == settings['preprocessing_version']
+            and model['aggregation'] == HISTORICAL_AGGREGATION
+            and model['validated'] is False,
+            'Unsupported historical buffered contract')
+    require(set(keys) == set(HEADS) and all(valid_hash(v) for v in keys.values()),
+            'Invalid historical exact keys')
+    entries = settings.get('model_profiles')
+    require(isinstance(entries, list) and len(entries) == len(HEADS)
+            and all(isinstance(p, dict) for p in entries), 'Missing original model_profiles')
+    profiles = {p.get('model_id'): p for p in entries}
+    require(set(profiles) == set(HEADS), 'Invalid original model_profiles')
+    order = {}
+    for id, (_, dims) in HEADS.items():
+        p = profiles[id]
+        labels = p.get('labels')
+        require(p.get('model_key') == keys[id] and p.get('output_type') == 'sigmoid'
+                and p.get('aggregation') == HISTORICAL_AGGREGATION
+                and isinstance(labels, list) and len(labels) == dims
+                and all(isinstance(v, str) and v for v in labels)
+                and len(set(labels)) == dims, 'Invalid historical label order or model key')
+        order[id] = labels
+    p = profiles[head]
+    require(p.get('embedding_model') == model['embedding']
+            and p.get('classification_model') == model['classifier']
+            and p.get('models_sha256') == model['hashes']
+            and sorted(order[head]) == model['labels'],
+            'Historical model profile differs from stored model')
+    for field, hashed_name in [('native_worker_sha256','essentia_cpp_worker_binary_sha256'),
+                               ('native_deployment_sha256','essentia_cpp_native_deployment_manifest_sha256')]:
+        require(valid_hash(settings.get(field)) and settings[field] == model['hashes'].get(hashed_name),
+                'Historical native identity mismatch')
+    threads = settings.get('threads')
+    require(type(threads) is int and threads > 0
+            and settings.get('os') in ('windows', 'linux', 'macos')
+            and settings.get('arch') in ('x86_64', 'aarch64'), 'Invalid historical platform or threads')
+    return dict(recipe_version=1, pipeline_revision=PIPELINE, exact_model_keys=keys,
+                inference_label_order=order, effective_threads=threads, enabled_improvements=[],
+                recipe_key=digest([1, PIPELINE, keys, order, threads, []]))
+
+
+def extract(path, historical=None):
     path = closed_db(path)
     before = file_hash(path)
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as conn:
@@ -125,7 +218,15 @@ def extract(path):
             keys, settings = json.loads(row[26]), json.loads(row[27])
             require(set(keys)==set(HEADS) and keys.get(head)==key, 'Producing run keys mismatch')
             require(valid_hash(row[28]), 'Unknown producing scanner executable')
-            recipe = settings.get('analysis_recipe') or {}
+            if historical is not None:
+                require(row[28] == historical['executable_sha256']
+                        and hashlib.sha256(row[27].encode('utf-8')).hexdigest() in historical['run_settings_sha256'],
+                        'Historical run is not bound by the reviewed evidence')
+                # Require strict parsing before reconstructing absent metadata.
+                settings, keys = strict_json(row[27]), strict_json(row[26])
+                recipe = historical_recipe(settings, keys, head, model)
+            else:
+                recipe = settings.get('analysis_recipe') or {}
             order = recipe.get('inference_label_order') or {}
             threads = recipe.get('effective_threads')
             improvements = recipe.get('enabled_improvements')
@@ -169,10 +270,13 @@ def extract(path):
                 'Cohort must be fresh, with exactly one successful attempt per track')
     closed_db(path)
     require(file_hash(path)==before, 'Sidecar changed during read')
-    return dict(sha256=before, identity=identity, profiles=profiles, tracks=tracks)
+    result = dict(sha256=before, identity=identity, profiles=profiles, tracks=tracks)
+    if historical is not None:
+        result['historical'] = historical
+    return result
 
 
-def paired_evidence(baseline, candidate, manifest):
+def paired_evidence(baseline, candidate, manifest, historical=None):
     """Return the public aggregate report and private verified cohort records."""
     manifest=manifest.resolve(strict=True)
     require(manifest.is_file() and manifest.stat().st_size<=4*1024*1024, 'Invalid manifest')
@@ -182,7 +286,7 @@ def paired_evidence(baseline, candidate, manifest):
             and all(t and t==t.strip() for t in expected), 'Invalid exact-key cohort manifest')
     baseline, candidate = closed_db(baseline), closed_db(candidate)
     require(not baseline.samefile(candidate), 'Two independent cohort DBs required')
-    left,right=extract(baseline),extract(candidate)
+    left,right=extract(baseline, historical),extract(candidate)
     a,b=left['identity'],right['identity']
     require(a['keys']!=b['keys'], 'Expected distinct exact profile keys')
     for field in ('label_order','threads','decoder_policy','os','arch'):
@@ -219,7 +323,7 @@ def paired_evidence(baseline, candidate, manifest):
                                        abs(struct.unpack('<f',xx)[0]-struct.unpack('<f',yy)[0]))
     equal=all(d['different_values']==0 for d in differences.values())
     def provenance(side):
-        return {k:side[k] for k in ('sha256','identity','profiles')}
+        return {k:side[k] for k in ('sha256','identity','profiles','historical') if k in side}
     report = dict(schema='essentia-exact-parity-evidence-v1',
                 status='EXACT_ON_COHORT' if equal else 'DIFFERENT_ON_COHORT',
                 baseline=provenance(left),candidate=provenance(right),
@@ -231,9 +335,9 @@ def paired_evidence(baseline, candidate, manifest):
     return report, left, right
 
 
-def compare(baseline, candidate, manifest):
+def compare(baseline, candidate, manifest, historical=None):
     # Preserve the aggregate-only v1 report contract.
-    return paired_evidence(baseline, candidate, manifest)[0]
+    return paired_evidence(baseline, candidate, manifest, historical)[0]
 
 
 if __name__ == '__main__':
@@ -241,7 +345,11 @@ if __name__ == '__main__':
     parser.add_argument('--baseline',type=Path,required=True)
     parser.add_argument('--candidate',type=Path,required=True)
     parser.add_argument('--manifest',type=Path,required=True,help='Exact planned track keys, one per line')
+    parser.add_argument('--historical-baseline', type=Path)
+    parser.add_argument('--historical-baseline-sha256')
     args=parser.parse_args()
-    report=compare(args.baseline,args.candidate,args.manifest)
+    historical = (load_historical(args.historical_baseline, args.historical_baseline_sha256)
+                  if args.historical_baseline is not None or args.historical_baseline_sha256 is not None else None)
+    report=compare(args.baseline,args.candidate,args.manifest,historical)
     print(json.dumps(report,indent=2,ensure_ascii=False))
     raise SystemExit(0 if report['status']=='EXACT_ON_COHORT' else 1)

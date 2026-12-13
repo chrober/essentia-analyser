@@ -13,7 +13,7 @@ import stat
 import sys
 
 from compare_profile_parity_evidence import (
-    HEADS, paired_evidence, digest, valid_hash, closed_db, file_hash, require,
+    HEADS, paired_evidence, digest, valid_hash, closed_db, file_hash, require, load_historical,
 )
 
 SCHEMA = 'essentia-profile-admission-review-v1'
@@ -118,8 +118,8 @@ def membership(track):
                                   'warned' if d['warning_count'] else 'other-stderr'))
 
 
-def binding(baseline, candidate, manifest, source_root):
-    report, left, right = paired_evidence(baseline, candidate, manifest)
+def binding(baseline, candidate, manifest, source_root, historical=None):
+    report, left, right = paired_evidence(baseline, candidate, manifest, historical)
     require(report['status'] == 'EXACT_ON_COHORT', 'Exact parity required for review')
     source_mode, target_mode = validate_profile(left), validate_profile(right)
     # This is an allowlist of reviewable transitions, not automatic compatibility.
@@ -171,8 +171,8 @@ def binding(baseline, candidate, manifest, source_root):
                 })
 
 
-def prepare(baseline, candidate, manifest, source_root):
-    facts = binding(baseline, candidate, manifest, source_root)
+def prepare(baseline, candidate, manifest, source_root, historical=None):
+    facts = binding(baseline, candidate, manifest, source_root, historical)
     return dict(schema=SCHEMA, binding=facts, decision='pending',
                 reviewer='', rationale='', limitations='',
                 scope_by_head={head: None for head in HEADS})
@@ -201,7 +201,7 @@ def text_field(value):
     return isinstance(value, str) and 0 < len(value.strip()) <= 8192 and len(value) <= 8192
 
 
-def verified_review(review, expected_sha256, baseline, candidate, manifest, source_root):
+def verified_review(review, expected_sha256, baseline, candidate, manifest, source_root, historical=None):
     decision = read_review(review, expected_sha256)
     require(isinstance(decision, dict) and set(decision) == {
         'schema', 'binding', 'decision', 'reviewer', 'rationale', 'limitations', 'scope_by_head'},
@@ -210,7 +210,7 @@ def verified_review(review, expected_sha256, baseline, candidate, manifest, sour
             'Explicit approved v1 decision required')
     require(all(text_field(decision[k]) for k in ('reviewer', 'rationale', 'limitations')),
             'Reviewer, rationale and limitations required')
-    facts = binding(baseline, candidate, manifest, source_root)
+    facts = binding(baseline, candidate, manifest, source_root, historical)
     # Canonical serialization also distinguishes booleans from integers.
     require(digest(decision['binding']) == digest(facts), 'Review binding differs from verified evidence')
     scopes = decision['scope_by_head']
@@ -248,13 +248,13 @@ def verified_review(review, expected_sha256, baseline, candidate, manifest, sour
     return result, facts
 
 
-def verify(review, expected_sha256, baseline, candidate, manifest, source_root):
-    return verified_review(review, expected_sha256, baseline, candidate, manifest, source_root)[0]
+def verify(review, expected_sha256, baseline, candidate, manifest, source_root, historical=None):
+    return verified_review(review, expected_sha256, baseline, candidate, manifest, source_root, historical)[0]
 
 
-def compile_runtime_policy(review, expected_sha256, baseline, candidate, manifest, source_root):
+def compile_runtime_policy(review, expected_sha256, baseline, candidate, manifest, source_root, historical=None):
     """Compile only a verified review; caller must explicitly trust the output digest."""
-    result, facts = verified_review(review, expected_sha256, baseline, candidate, manifest, source_root)
+    result, facts = verified_review(review, expected_sha256, baseline, candidate, manifest, source_root, historical)
     require(set(result['heads']) == set(HEADS),
             'Runtime v1 requires both genre and moodtheme to be explicitly reviewed')
     evidence = facts['evidence']
@@ -314,6 +314,8 @@ def main(argv=None):
         p = sub.add_parser(command)
         for field in ('baseline', 'candidate', 'manifest', 'source-root'):
             p.add_argument('--' + field, type=Path, required=True)
+        p.add_argument('--historical-baseline', type=Path)
+        p.add_argument('--historical-baseline-sha256')
         if command == 'prepare':
             p.add_argument('--output', type=Path, required=True,
                            help='New private UTF-8 review template; never overwritten')
@@ -335,7 +337,9 @@ def main(argv=None):
                                   member_policy_sha256s=[p['sha256'] for p in policy['policies']],
                                   admission_granted=False, runtime_activation=False), indent=2))
             return 0
-        inputs = (args.baseline, args.candidate, args.manifest, args.source_root)
+        historical = (load_historical(args.historical_baseline, args.historical_baseline_sha256)
+                      if args.historical_baseline is not None or args.historical_baseline_sha256 is not None else None)
+        inputs = (args.baseline, args.candidate, args.manifest, args.source_root, historical)
         if args.command == 'prepare':
             root = args.source_root.resolve(strict=True)
             parent = args.output.parent.resolve(strict=True)
