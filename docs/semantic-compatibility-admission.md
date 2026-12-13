@@ -199,8 +199,7 @@ verification in a bounded scan. Use one writer and stable source root.
 
 Similarity and Guidance readers must support this same directional
 contract before publishing mixed-profile generations. They are intentionally
-not changed here. Improvement-specific reanalysis remains a separate
-selection and execution policy. There is still no actual approved policy
+not changed here. [Improvement-specific reanalysis](improvement-selection.md) is a separate explicit selection and execution policy; it cannot yet be combined with runtime admission. There is still no actual approved policy
 for the existing private library.
 
 CI tests use synthetic SQLite cohorts and small byte fixtures, including

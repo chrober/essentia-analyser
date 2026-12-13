@@ -684,6 +684,8 @@ pub struct ScanSummary {
     retained_unverified: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic_admission: Option<AdmissionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    improvement_reanalysis: Option<ImprovementSummary>,
     selection_skipped: usize,
     pending: usize,
     analyzed: usize,
@@ -706,6 +708,14 @@ pub struct ScanSummary {
     track_reconciliation: Option<crate::track_reconciliation::MoveReport>,
 }
 
+
+#[derive(Debug,Serialize)]
+struct ImprovementSummary {
+    improvement_id:&'static str,
+    history_candidates:usize,
+    changed_source_skipped:usize,
+    unchanged_stat_selected:usize,
+}
 
 #[derive(Debug,Serialize)]
 struct AdmissionSummary {
@@ -1135,6 +1145,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
         "max_new": options.max_new,
         "max_errors": options.max_errors,
         "reanalyse": options.reanalyse,
+        "improvement_reanalysis_id": if options.reanalyse==Some("improved"){Some(crate::improvement_plan::enabled_rule(&options.backend)?.id)}else{None},
         "allow_profile_migration": options.allow_profile_migration,
         "semantic_admission_policy_sha256": options.admission_policy_sha256,
         "embedding_export": options.embedding_dir.is_some(),
@@ -1384,6 +1395,60 @@ fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
     }
 }
 
+fn improvement_selection(options:&ScanOptions<'_>)->Result<Option<crate::improvement_plan::RetrySelection>>{
+    if options.reanalyse!=Some("improved"){return Ok(None)}
+    if options.remove_missing||options.reconcile_moved||options.embedding_dir.is_some()
+        ||options.admission_policy.is_some()||options.admission_policy_sha256.is_some(){
+        bail!("Improvement reanalysis is separate from catalogue maintenance, embeddings and semantic admission")
+    }
+    let root=options.source_root.context("--reanalyse improved requires --source-root")?;
+    Ok(Some(crate::improvement_plan::RetrySelection::new(&options.backend,root,options.library_root)?))
+}
+
+fn improvement_summary(retry:Option<&crate::improvement_plan::RetrySelection>)->Option<ImprovementSummary>{
+    retry.map(|r|ImprovementSummary{improvement_id:r.rule.id,history_candidates:0,changed_source_skipped:0,unchanged_stat_selected:0})
+}
+
+/// None = not selected; Some(None) = ordinary scan/explicit old selection;
+/// Some(Some(evidence)) = diagnostic-driven selection pending current stat.
+fn selected_for_scan(conn:Option<&Connection>,track:&str,profiles:&[Profile],options:&ScanOptions<'_>,
+    retry:Option<&crate::improvement_plan::RetrySelection>,summary:&mut ScanSummary)
+    ->Result<Option<Option<crate::improvement_plan::RetryEvidence>>>{
+    if let Some(retry)=retry{
+        let db=conn.context("Improvement reanalysis requires an existing feature database")?;
+        let ids:Vec<_>=profiles.iter().map(|p|p.descriptor.id.as_str()).collect();
+        if let Some(evidence)=retry.evidence(db,track,&ids)?{
+            summary.improvement_reanalysis.as_mut().expect("improvement summary").history_candidates+=1;
+            return Ok(Some(Some(evidence)))
+        }
+    }else if select_reanalysis(conn,track,profiles,options.reanalyse)?{return Ok(Some(None))}
+    summary.selection_skipped+=1;
+    Ok(None)
+}
+
+fn retry_source_path(options:&ScanOptions<'_>,track:&str,retry:Option<&crate::improvement_plan::RetrySelection>)->Result<PathBuf>{
+    let path=selected_source_path(options,track)?;
+    if let Some(retry)=retry{
+        return retry.checked_source(&path,options.source_root.context("Missing improvement source root")?)
+    }
+    Ok(path)
+}
+
+fn retry_stat_matches(evidence:Option<crate::improvement_plan::RetryEvidence>,state:(i64,i64),
+    track:&str,summary:&mut ScanSummary,progress:&mut ScanProgress)->bool{
+    let Some(evidence)=evidence else{return true};
+    let report=summary.improvement_reanalysis.as_mut().expect("improvement summary");
+    if evidence.state!=state{
+        report.changed_source_skipped+=1;
+        summary.selection_skipped+=1;
+        progress.detail(format_args!("IMPROVEMENT SKIP {track}: source stat changed since attempt {}",evidence.attempt_id));
+        return false
+    }
+    report.unchanged_stat_selected+=1;
+    progress.detail(format_args!("IMPROVEMENT CANDIDATE {track}: {} (attempt {})",report.improvement_id,evidence.attempt_id));
+    true
+}
+
 fn reconcile_catalogue(
     conn:Option<&mut Connection>, options:&ScanOptions<'_>, profiles:&[Profile], tracks:&[String],
     run_id:Option<i64>, progress:&mut ScanProgress,
@@ -1421,10 +1486,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
     let admission=load_admission(&options,&profiles)?;
+    let retry=improvement_selection(&options)?;
     // Cheap database-only check before NAS manifest path validation.
     if let Some(conn) = storage::open_readonly_scan_db(options.db)? {
         scan_profile_gate(&conn,&profiles,&options,admission.as_ref())?;
-    } else if admission.is_some(){bail!("Runtime admission requires an existing v4 database")}
+    } else if admission.is_some()||retry.is_some(){bail!("Admission and improvement reanalysis require an existing feature database")}
     progress.check_cancel()?;
     progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
@@ -1440,7 +1506,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         bail!("Parallel analysis requires --threads 1 to avoid ONNX oversubscription");
     }
     if options.workers > 1 && !options.dry_run {
-        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref());
+        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref(),retry.as_ref());
     }
     let mut conn = if options.dry_run {
         storage::open_readonly_scan_db(options.db)?
@@ -1464,6 +1530,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
         semantic_admission:admission_summary(admission.as_ref()),
+        improvement_reanalysis:improvement_summary(retry.as_ref()),
     };
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
     scan_status(progress,&summary,started,options.dry_run,true);
@@ -1483,14 +1550,11 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         }
         summary.checked += 1;
         scan_status(progress, &summary, started, options.dry_run, false);
-        if !select_reanalysis(conn.as_ref(), &track, &profiles, options.reanalyse)? {
-            summary.selection_skipped += 1;
-            continue;
-        }
-        let path = match selected_source_path(&options, &track) {
+        let Some(evidence)=selected_for_scan(conn.as_ref(),&track,&profiles,&options,retry.as_ref(),&mut summary)? else{continue};
+        let path = match retry_source_path(&options,&track,retry.as_ref()) {
             Ok(path) => path,
             Err(e) => {
-                if let Some(run_id) = run_id {
+                if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"mapping_failed",None,Some(&e))?;
                 }
                 summary.failures += 1;
@@ -1501,7 +1565,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         let state = match crate::batch::file_stat(&path) {
             Ok(stat) => stat,
             Err(error) => {
-                if let Some(run_id) = run_id {
+                if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"source_unavailable",None,Some(&error))?;
                 }
                 summary.missing_files += 1;
@@ -1509,6 +1573,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                 continue;
             }
         };
+        if !retry_stat_matches(evidence,state,&track,&mut summary,progress){continue}
         if options.dry_run {
             if let Some(expected)=summary.track_reconciliation.as_ref().and_then(|r|r.planned.get(&track)) {
                 if *expected!=state {bail!("Source changed after reconciliation preview")}
@@ -1709,6 +1774,7 @@ fn scan_parallel(
     started: Instant,
     progress: &mut ScanProgress,
     admission:Option<&crate::semantic_admission::Admission>,
+    retry:Option<&crate::improvement_plan::RetrySelection>,
 ) -> Result<ScanSummary> {
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1739,6 +1805,7 @@ fn scan_parallel(
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
         semantic_admission:admission_summary(admission),
+        improvement_reanalysis:improvement_summary(retry),
     };
 
     progress.event_phase("analysing");
@@ -1818,14 +1885,11 @@ fn scan_parallel(
             }
             summary.checked += 1;
             scan_status(progress, &summary, started, false, false);
-            if !select_reanalysis(Some(&conn), &track, &profiles, options.reanalyse)? {
-                summary.selection_skipped += 1;
-                continue;
-            }
-            let path = match selected_source_path(&options, &track) {
+            let Some(evidence)=selected_for_scan(Some(&conn),&track,&profiles,&options,retry,&mut summary)? else{continue};
+            let path = match retry_source_path(&options,&track,retry) {
                 Ok(path) => path,
                 Err(err) => {
-                    crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;
+                    if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;}
                     summary.failures += 1;
                     progress.message(format_args!("MAPPING ERROR {track}: {err:#}"));
                     continue;
@@ -1834,12 +1898,13 @@ fn scan_parallel(
             let state = match crate::batch::file_stat(&path) {
                 Ok(state) => state,
                 Err(err) => {
-                    crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;
+                    if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;}
                     summary.missing_files += 1;
                     progress.message(format_args!("SOURCE UNAVAILABLE {}: {err:#}", path.display()));
                     continue;
                 }
             };
+            if !retry_stat_matches(evidence,state,&track,&mut summary,progress){continue}
             if handle_admission(Some(&conn),&options,admission,&track,state,&mut summary,progress)?{continue}
             if options.reanalyse.is_none() {
                 let decision = incremental_decision(
@@ -2093,6 +2158,106 @@ mod tests {
     }
 
     #[test]
+    fn improved_preview_selects_only_unchanged_failed_sources_and_never_initializes_onnx(){
+        let temp=tempfile::tempdir().unwrap();
+        let music=temp.path().join("music");
+        let models=temp.path().join("models");
+        std::fs::create_dir(&music).unwrap();
+        std::fs::create_dir(&models).unwrap();
+        for key in ["long.flac","container.flac","changed.flac","unknown.flac","new.flac","active.flac","retried.flac"]{
+            std::fs::write(music.join(key),b"fixture bytes").unwrap();
+        }
+        let registry=serde_json::json!({"schema_version":2,"models":[
+            {"id":"genre","capability":"genre","embedding_model":"encoder.onnx","classification_model":"genre.onnx","metadata":"genre.json","embedding_dimensions":1280,"expected_classes":87,"output_type":"sigmoid"},
+            {"id":"moodtheme","capability":"mood_theme","embedding_model":"encoder.onnx","classification_model":"mood.onnx","metadata":"mood.json","embedding_dimensions":1280,"expected_classes":56,"output_type":"sigmoid"}
+        ]});
+        let registry_path=temp.path().join("registry.json");
+        std::fs::write(&registry_path,registry.to_string()).unwrap();
+        for (file,dims) in [("genre",87),("mood",56)]{
+            std::fs::write(models.join(format!("{file}.onnx")),b"not an ONNX model").unwrap();
+            let labels=(0..dims).map(|i|format!("label{i:03}")).collect::<Vec<_>>();
+            std::fs::write(models.join(format!("{file}.json")),serde_json::json!({"classes":labels}).to_string()).unwrap();
+        }
+        std::fs::write(models.join("encoder.onnx"),b"not an ONNX model").unwrap();
+        let db=temp.path().join("features.db");
+        let mut conn=storage::open_scan_db(&db).unwrap();
+        let report=fake_report();let profiles=test_profiles(&report);
+        let run=fixture_run(&conn,&profiles);
+        let buffered=BackendChoice::Essentia{executable:PathBuf::from("not-a-worker"),
+            worker_sha256:"a".repeat(64),deployment_sha256:None,timeout_seconds:900,
+            decoder_policy:Some(crate::essentia_worker::DecoderPolicy::Accept),
+            container_recovery:false,patch_streaming:false,pcm_streaming:false};
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",params![
+            serde_json::json!({"source_root":music,"preprocessing_version":buffered.preprocessing(),"decoder_warning_policy":"accept"}).to_string(),run]).unwrap();
+        let cap="Native response failed: Essentia C++ frontend error: song exceeds native IPC patch cap; specify a smaller explicit max-patches";
+        let open="Native response failed: Essentia C++ frontend error: AudioLoader: Could not open file fixture";
+        for (key,error,changed) in [("long.flac",cap,false),("container.flac",open,false),
+            ("changed.flac",cap,true),("unknown.flac","Native response failed",false),
+            ("active.flac",cap,false),("retried.flac",cap,false)]{
+            let mut state=crate::batch::file_stat(&music.join(key)).unwrap();
+            if changed {state.0+=1;}
+            crate::scan_history::record(&conn,run,key,Some(state),"analysis_failed",None,Some(&anyhow::anyhow!("{}",error))).unwrap();
+        }
+        persist_into(&mut conn,"active.flac",&report,Some(crate::batch::file_stat(&music.join("active.flac")).unwrap())).unwrap();
+        let previous=fixture_run(&conn,&profiles);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1 WHERE run_id=?2",params![
+            serde_json::json!({"source_root":music,"analysis_recipe":{"enabled_improvements":["native-patch-streaming-v1"]}}).to_string(),previous]).unwrap();
+        crate::scan_history::record(&conn,previous,"retried.flac",Some(crate::batch::file_stat(&music.join("retried.flac")).unwrap()),"analysis_failed",None,Some(&anyhow::anyhow!("{}",cap))).unwrap();
+        drop(conn);
+        let before=std::fs::read(&db).unwrap();
+        let options=|backend:BackendChoice|ScanOptions{
+            bliss_db:None,tracks_file:None,excludes:&[],remove_missing:false,reconcile_moved:false,
+            admission_policy:None,admission_policy_sha256:None,embedding_dir:None,db:&db,models_dir:&models,
+            registry:Some(&registry_path),models:"genre,moodtheme",source_root:Some(&music),library_root:None,
+            only_track:None,reanalyse:Some("improved"),allow_profile_migration:false,requested_priority:None,
+            max_new:None,max_errors:5,threads:1,workers:2,dry_run:true,backend,
+        };
+        let mut p=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
+        assert!(scan(options(buffered.clone()),&mut p).is_err());
+        let streaming=buffered.clone().with_pcm_streaming(true).unwrap();
+        let v=serde_json::to_value(scan(options(streaming),&mut p).unwrap()).unwrap();
+        assert_eq!(v["pending"],1);
+        assert_eq!(v["improvement_reanalysis"]["improvement_id"],"native-streaming-v1");
+        assert_eq!(v["improvement_reanalysis"]["history_candidates"],2);
+        assert_eq!(v["improvement_reanalysis"]["changed_source_skipped"],1);
+        assert_eq!(v["improvement_reanalysis"]["unchanged_stat_selected"],1);
+        assert_eq!(v["selection_skipped"],6);
+        assert_eq!(v["analyzed"],0);assert_eq!(v["model_sessions_initialized"],false);
+        let v=serde_json::to_value(scan(options(buffered.clone().with_container_recovery(true).unwrap()),&mut p).unwrap()).unwrap();
+        assert_eq!(v["pending"],1);assert_eq!(v["improvement_reanalysis"]["improvement_id"],"container-recovery-v1");
+        assert_eq!(v["improvement_reanalysis"]["history_candidates"],1);
+        assert_eq!(v["model_sessions_initialized"],false);
+        assert_eq!(before,std::fs::read(&db).unwrap());
+        // Explicit mixed-profile write consent remains a separate requirement.
+        let mut writable=options(buffered.clone().with_patch_streaming(true).unwrap());
+        writable.dry_run=false;
+        assert!(scan(writable,&mut p).is_err());
+        assert_eq!(before,std::fs::read(&db).unwrap());
+        // Simulate a completed streaming retry of the sole eligible source.
+        let conn=storage::open_scan_db(&db).unwrap();
+        crate::scan_history::record(&conn,previous,"long.flac",
+            Some(crate::batch::file_stat(&music.join("long.flac")).unwrap()),"analysis_failed",None,
+            Some(&anyhow::anyhow!("{}",cap))).unwrap();
+        let attempts:i64=conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get(0)).unwrap();
+        drop(conn);
+        // Actual writable serial/parallel selection, no eligible attempts and
+        // deliberately invalid model/worker files: must not initialize ONNX.
+        let mut workers=vec![1];
+        if crate::parallel::available_worker_capacity()>=2{workers.push(2)}
+        for count in workers{
+            let mut opts=options(buffered.clone().with_pcm_streaming(true).unwrap());
+            opts.dry_run=false;opts.workers=count;opts.allow_profile_migration=true;
+            let v=serde_json::to_value(scan(opts,&mut p).unwrap()).unwrap();
+            assert_eq!(v["pending"],0);
+            assert_eq!(v["model_sessions_initialized"],false);
+            assert_eq!(v["improvement_reanalysis"]["changed_source_skipped"],1);
+            let conn=storage::open_scan_db(&db).unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),attempts);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM feature_tracks",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        }
+    }
+
+    #[test]
     fn exact_move_preview_and_repeat_preserve_vectors_and_original_attempt() {
         let temp=tempfile::tempdir().unwrap();
         let music=temp.path().join("music");
@@ -2218,7 +2383,7 @@ mod tests {
             missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
             limit_reached:false,cancelled:false,elapsed_seconds:0.0,
             model_sessions_initialized:true,experimental_results:true,
-            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,
+            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,improvement_reanalysis:None,
         };
         let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
         for track in ["one.flac","two.flac"]{

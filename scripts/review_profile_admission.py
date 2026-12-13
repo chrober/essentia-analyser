@@ -52,25 +52,36 @@ def source_path(root, key):
     return resolved
 
 
+def source_stamp(path):
+    # Compare like-for-like metadata obtained from independently opened file
+    # handles. Windows path stat and handle stat can disagree transiently
+    # (e.g. cached directory metadata after a recent close). Do not relax
+    # identity or timestamp equality or retry a mismatching content hash.
+    with path.open('rb') as f:
+        meta = os.fstat(f.fileno())
+        require(stat.S_ISREG(meta.st_mode), 'Cohort source must be a regular file')
+        return stable_stamp(meta)
+
+
 def hash_source(path, size):
-    before = path.stat()
-    require(stat.S_ISREG(before.st_mode) and before.st_size == size and size > 0,
+    before = source_stamp(path)
+    require(before[2] == size and size > 0,
             'Cohort source size differs from stored evidence')
     h = hashlib.sha256()
     remaining = size
     with path.open('rb') as f:
         # Bound actual bytes read even if the file grows during hashing.
-        require(stable_stamp(os.fstat(f.fileno())) == stable_stamp(before),
+        require(stable_stamp(os.fstat(f.fileno())) == before,
                 'Source changed before hash')
         while remaining:
             block = f.read(min(remaining, 65536))
             require(block, 'Source shortened during hash')
             h.update(block)
             remaining -= len(block)
-        require(not f.read(1) and stable_stamp(os.fstat(f.fileno())) == stable_stamp(before),
+        require(not f.read(1) and stable_stamp(os.fstat(f.fileno())) == before,
                 'Source changed during hash')
-    require(stable_stamp(path.stat()) == stable_stamp(before), 'Source changed after hash')
-    return h.hexdigest(), stable_stamp(before)
+    require(source_stamp(path) == before, 'Source changed after hash')
+    return h.hexdigest(), before
 
 
 def validate_profile(side):
@@ -130,7 +141,7 @@ def binding(baseline, candidate, manifest, source_root):
         member = membership(track)
         members[digest(member)] = member
     for key, (path, stamp) in stamps.items():
-        require(source_path(root, key) == path and stable_stamp(path.stat()) == stamp,
+        require(source_path(root, key) == path and source_stamp(path) == stamp,
                 'Cohort changed before review completed')
     # Catch a DB/manifest mutation after the original evidence extraction too.
     require(file_hash(closed_db(baseline)) == report['baseline']['sha256']

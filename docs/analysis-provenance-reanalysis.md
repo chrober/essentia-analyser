@@ -31,6 +31,7 @@ No flag: ordinary incremental scan, no profile-only rebuild.
   legacy rejected records without a stored result are also candidates.
 - --reanalyse incompatible: only existing requested heads with a different
   fingerprint (the selected track's requested heads are regenerated together).
+- --reanalyse improved: explicit diagnostic-driven retry for the selected available processing improvement; see [improvement-specific selection](improvement-selection.md).
 - --reanalyse all: all selected tracks, including new ones.
 
 --dry-run performs read-only selection/stat checks, not ONNX or native decoding.
@@ -72,10 +73,7 @@ Do not run concurrent writers on the same scan database.
 
 No changes to models, DSP, decoder behavior or native worker in this milestone.
 Keep using explicit --decoder-warning-policy accept for tolerant diagnostic scans.
-No automatic reanalysis flag is enabled by default. Later: stable structured
-failure codes and improvement rules (explicit --reanalyse improved), decoded
-sample/duration and fallback path telemetry, run completion state, semantic
-profile compatibility evidence, generation migration, retry/resume plans.
+No automatic reanalysis flag is enabled by default. Improvement-specific selection is now explicit, and the [semantic compatibility admission contract](semantic-compatibility-admission.md) remains separate. Later: decoded sample/duration and fallback telemetry, run completion state, generation migration and consumer integration.
 Long-track and unusual-container work and exact native parity remain separate.
 The current writer uses schema v4. See [explicit migration and pre-release compatibility policy](schema-v4-consolidation.md). Backup before migrating an existing v3 sidecar.
 

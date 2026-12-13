@@ -1,20 +1,23 @@
-//! Planned improvements are not installed fixes. This report is a conservative
-//! read-only cohort planner, not a retry manifest or permission to write.
+//! Diagnostic improvement registry and conservative explicit retry selection.
+//! Availability means an experimental implementation exists, not approval of
+//! its output or automatic authorization to write mixed profiles.
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection,OpenFlags};
 use serde::Serialize;
-use std::{collections::{BTreeMap,BTreeSet},path::Path};
+use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf}};
+use crate::essentia_worker::{BackendChoice,guarded_policy};
+use serde_json::Value;
 
 #[derive(Clone,Copy,Serialize)]
-struct Rule {
-    id:&'static str,
+pub(crate) struct Rule {
+    pub(crate) id:&'static str,
     diagnostic_code:&'static str,
     scope:&'static str,
     available:bool,
 }
 const RULES:[Rule;3]=[
-    Rule{id:"container-recovery-v1",diagnostic_code:"decoder.open_failed",scope:"latest_failed_attempt",available:false},
-    Rule{id:"native-streaming-v1",diagnostic_code:"native.patch_limit_exceeded",scope:"latest_failed_attempt",available:false},
+    Rule{id:"container-recovery-v1",diagnostic_code:"decoder.open_failed",scope:"latest_failed_attempt",available:true},
+    Rule{id:"native-streaming-v1",diagnostic_code:"native.patch_limit_exceeded",scope:"latest_failed_attempt",available:true},
     Rule{id:"packet-recovery-v1",diagnostic_code:"decoder.invalid_packet",scope:"current_warned_feature",available:false},
 ];
 
@@ -31,8 +34,119 @@ pub struct Plan {
     requested_models:Vec<String>,
     history_available:bool,
     automatic_reanalysis:bool,
+    requires_explicit_mode_and_source_check:bool,
     executable_improvements:usize,
     cohorts:Vec<Cohort>,
+}
+
+/// Both streaming protocols solve the old buffered patch limit. A completed
+/// attempt with either mode consumes that benefit for the same source stat.
+fn applied(rule:Rule,settings:&Value)->bool{
+    let ids:&[&str]=match rule.id{
+        "native-streaming-v1"=>&["native-streaming-v1","native-patch-streaming-v1","native-pcm-streaming-v1"],
+        "container-recovery-v1"=>&["container-recovery-v1"],
+        _=>&["packet-recovery-v1"],
+    };
+    let recipe=settings["analysis_recipe"]["enabled_improvements"].as_array();
+    if recipe.is_some_and(|a|a.iter().any(|v|v.as_str().is_some_and(|id|ids.contains(&id)))){return true}
+    let pre=settings["preprocessing_version"].as_str().unwrap_or("");
+    match rule.id{
+        "native-streaming-v1"=>pre.ends_with("-patch-stream-v1-unvalidated")||pre.ends_with("-pcm-stream-v1-unvalidated"),
+        "container-recovery-v1"=>pre==crate::essentia_worker::RECOVERY_PREPROCESSING,
+        _=>false,
+    }
+}
+
+/// Select the benefit from the explicitly requested backend, never from a
+/// diagnostic alone. One mode per run, same guard policy as the failed input.
+pub(crate) fn enabled_rule(backend:&BackendChoice)->Result<Rule>{
+    let id=if backend.recovery_enabled(){"container-recovery-v1"}
+        else if backend.patch_streaming()||backend.pcm_streaming(){"native-streaming-v1"}
+        else{bail!("--reanalyse improved requires --container-recovery, --native-patch-streaming or --native-pcm-streaming")};
+    if guarded_policy(backend.preprocessing()).is_none(){bail!("Improvement retry requires explicit guarded native decoding")}
+    Ok(*RULES.iter().find(|r|r.id==id&&r.available).expect("enabled rule"))
+}
+
+pub(crate) struct RetrySelection{
+    pub rule:Rule,
+    root:PathBuf,
+    library_root:Option<String>,
+    decoder_policy:&'static str,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct RetryEvidence{
+    pub attempt_id:i64,
+    pub state:(i64,i64),
+}
+
+impl RetrySelection{
+    pub fn new(backend:&BackendChoice,root:&Path,library_root:Option<&str>)->Result<Self>{
+        let rule=enabled_rule(backend)?;
+        let root=std::fs::canonicalize(root).context("Cannot resolve improvement source root")?;
+        if !root.is_dir(){bail!("Improvement source root must be a directory")}
+        Ok(Self{rule,root,library_root:library_root.map(str::to_owned),
+            decoder_policy:guarded_policy(backend.preprocessing()).expect("guarded").name()})
+    }
+
+    fn same_root(&self,settings:&Value)->bool{
+        settings["library_root"].as_str()==self.library_root.as_deref()
+            && settings["source_root"].as_str().and_then(|s|std::fs::canonicalize(s).ok())
+                .is_some_and(|p|p==self.root)
+    }
+
+    /// The original failure has only a stat, not a verified source digest.
+    /// Require the latest relevant failure to match every selected head and
+    /// the recorded mapping. Never replace any active result in this mode.
+    /// A later completed attempt of the same benefit at the same stat
+    /// consumes the retry, even if a subsequent ordinary retry failed again.
+    pub fn evidence(&self,conn:&Connection,track:&str,ids:&[&str])->Result<Option<RetryEvidence>>{
+        if !crate::scan_history::has_history(conn)?{return Ok(None)}
+        let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM feature_tracks WHERE track_file=?1)",[track],|r|r.get(0))?;
+        if active{return Ok(None)}
+        let mut stmt=conn.prepare_cached("SELECT a.attempt_id,a.outcome,a.file_size,a.modified_ns,a.error_message,
+            r.model_keys_json,r.settings_json FROM analysis_attempts a JOIN analysis_runs r USING(run_id)
+            WHERE a.track_file=?1 ORDER BY a.attempt_id DESC")?;
+        let mut rows=stmt.query([track])?;
+        let mut latest:Option<RetryEvidence>=None;
+        while let Some(row)=rows.next()?{
+            let keys:BTreeMap<String,String>=serde_json::from_str(&row.get::<_,String>(5)?)?;
+            if !ids.iter().any(|id|keys.contains_key(*id)){continue}
+            let settings:Value=serde_json::from_str(&row.get::<_,String>(6)?)?;
+            let state=row.get::<_,Option<i64>>(2)?.zip(row.get::<_,Option<i64>>(3)?);
+            if let Some(first)=latest{
+                if state==Some(first.state)&&applied(self.rule,&settings){return Ok(None)}
+                continue
+            }
+            if !ids.iter().all(|id|keys.contains_key(*id)){return Ok(None)}
+            let outcome:String=row.get(1)?;
+            let error:Option<String>=row.get(4)?;
+            let Some(state)=state.filter(|s|s.0>0&&s.1>=0) else{return Ok(None)};
+            let pre=settings["preprocessing_version"].as_str().unwrap_or("");
+            if outcome!="analysis_failed"
+                ||crate::diagnostic_inventory::failure_code(&outcome,error.as_deref())!=self.rule.diagnostic_code
+                ||applied(self.rule,&settings)
+                ||guarded_policy(pre).map(|p|p.name())!=Some(self.decoder_policy)
+                ||settings["decoder_warning_policy"].as_str()!=Some(self.decoder_policy)
+                ||!self.same_root(&settings){
+                return Ok(None)
+            }
+            latest=Some(RetryEvidence{attempt_id:row.get(0)?,state});
+        }
+        Ok(latest)
+    }
+
+    /// Check mapped paths too, not only filesystem discovery. No descendant
+    /// symlink or reparse traversal, and no changing root alias.
+    pub fn checked_source(&self,path:&Path,configured_root:&Path)->Result<PathBuf>{
+        if std::fs::canonicalize(configured_root)?!=self.root{bail!("Improvement source root changed")}
+        let relative=path.strip_prefix(configured_root).context("Improvement source is outside configured root")?;
+        let parts=relative.components().map(|p|match p{
+            std::path::Component::Normal(s)=>s.to_str().context("Non-UTF8 improvement source"),
+            _=>bail!("Unsafe improvement source component"),
+        }).collect::<Result<Vec<_>>>()?;
+        crate::library_discovery::checked_path(&self.root,&parts.join("/"))
+    }
 }
 
 fn table(conn:&Connection,name:&str)->Result<bool>{
@@ -62,12 +176,11 @@ fn inspect_connection(conn:&Connection,ids:Vec<String>,include_tracks:bool)->Res
         bail!("Improvement report requires feature schema v3 or v4");
     }
     let wanted:BTreeSet<&str>=ids.iter().map(String::as_str).collect();
-    let mut current:BTreeMap<String,BTreeSet<String>>=BTreeMap::new();
-    let mut stmt=conn.prepare("SELECT track_file,model_id FROM feature_tracks")?;
+    let mut current:BTreeSet<String>=BTreeSet::new();
+    let mut stmt=conn.prepare("SELECT DISTINCT track_file FROM feature_tracks")?;
     let mut rows=stmt.query([])?;
     while let Some(row)=rows.next()? {
-        let id:String=row.get(1)?;
-        if wanted.contains(id.as_str()) { current.entry(row.get(0)?).or_default().insert(id); }
+        current.insert(row.get(0)?);
     }
     drop(rows); drop(stmt);
     let mut candidates:BTreeMap<&str,BTreeSet<String>>=RULES.iter().map(|r|(r.id,BTreeSet::new())).collect();
@@ -112,28 +225,38 @@ fn inspect_connection(conn:&Connection,ids:Vec<String>,include_tracks:bool)->Res
         let mut rows=stmt.query([])?;
         let mut track=String::new();
         let mut observed=BTreeSet::<String>::new();
+        let mut latest_candidates:BTreeMap<&str,(i64,i64)>=BTreeMap::new();
         // A more recent observation for ANY requested head makes the older
         // full-cohort failure ambiguous; fail closed rather than retry it.
         while let Some(row)=rows.next()? {
             let key:String=row.get(0)?;
-            if key!=track {track=key;observed.clear();}
+            if key!=track {track=key;observed.clear();latest_candidates.clear();}
             let keys:BTreeMap<String,String>=serde_json::from_str(&row.get::<_,String>(5)?)?;
             let covered: BTreeSet<String>=keys.keys().filter(|id|wanted.contains(id.as_str())).cloned().collect();
             if covered.is_empty(){continue;}
             let first=observed.is_empty();
             observed.extend(covered.iter().cloned());
-            if !first || covered.len()!=ids.len() || current.contains_key(&track){continue;}
+            let state=row.get::<_,Option<i64>>(2)?.zip(row.get::<_,Option<i64>>(3)?);
+            let settings:Value=serde_json::from_str(&row.get::<_,String>(6)?)?;
+            if !first {
+                for rule in RULES.iter().filter(|r|r.scope=="latest_failed_attempt"){
+                    if state.is_some()&&state==latest_candidates.get(rule.id).copied()&&applied(*rule,&settings){
+                        candidates.get_mut(rule.id).unwrap().remove(&track);
+                        latest_candidates.remove(rule.id);
+                    }
+                }
+                continue;
+            }
+            if covered.len()!=ids.len() || current.contains(&track){continue;}
             let outcome:String=row.get(1)?;
-            let size:Option<i64>=row.get(2)?;
-            let modified:Option<i64>=row.get(3)?;
-            if outcome!="analysis_failed" || size.is_none() || modified.is_none(){continue;}
+            let Some(state)=state.filter(|s|s.0>0&&s.1>=0) else{continue};
+            if outcome!="analysis_failed"{continue;}
             let error:Option<String>=row.get(4)?;
             let code=crate::diagnostic_inventory::failure_code(&outcome,error.as_deref());
-            let settings:serde_json::Value=serde_json::from_str(&row.get::<_,String>(6)?)?;
-            let applied=settings["analysis_recipe"]["enabled_improvements"].as_array();
             for rule in RULES.iter().filter(|r|r.scope=="latest_failed_attempt" && r.diagnostic_code==code){
-                if applied.is_some_and(|a|a.iter().any(|v|v.as_str()==Some(rule.id))){continue;}
+                if applied(*rule,&settings){continue;}
                 candidates.get_mut(rule.id).unwrap().insert(track.clone());
+                latest_candidates.insert(rule.id,state);
             }
         }
     }
@@ -141,13 +264,78 @@ fn inspect_connection(conn:&Connection,ids:Vec<String>,include_tracks:bool)->Res
         let keys=candidates.remove(rule.id).unwrap();
         Cohort{rule:*rule,potential_tracks:keys.len(),track_keys:include_tracks.then(||keys.into_iter().collect())}
     }).collect();
-    Ok(Plan{contract_version:1,requested_models:ids,history_available:history,
-        automatic_reanalysis:false,executable_improvements:0,cohorts})
+    Ok(Plan{contract_version:2,requested_models:ids,history_available:history,
+        automatic_reanalysis:false,requires_explicit_mode_and_source_check:true,
+        executable_improvements:RULES.iter().filter(|r|r.available).count(),cohorts})
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    const CAP:&str="Native response failed: Essentia C++ frontend error: song exceeds native IPC patch cap; specify a smaller explicit max-patches";
+    const OPEN:&str="Native response failed: Essentia C++ frontend error: AudioLoader: Could not open file fixture";
+    fn backend(mode:&str)->BackendChoice{
+        BackendChoice::Essentia{executable:PathBuf::from("fixture"),worker_sha256:"a".repeat(64),deployment_sha256:None,
+            timeout_seconds:900,decoder_policy:Some(crate::essentia_worker::DecoderPolicy::Accept),
+            container_recovery:mode=="recovery",patch_streaming:mode=="patch",pcm_streaming:mode=="pcm"}
+    }
+    fn run(conn:&Connection,root:&Path,keys:&str,backend:&BackendChoice,improvements:&[&str])->i64{
+        let settings=serde_json::json!({"source_root":root,"library_root":null,
+            "preprocessing_version":backend.preprocessing(),"decoder_warning_policy":"accept",
+            "analysis_recipe":{"enabled_improvements":improvements}});
+        conn.execute("INSERT INTO analysis_runs(analyser_version,settings_json,model_keys_json) VALUES('fixture',?1,?2)",
+            rusqlite::params![settings.to_string(),keys]).unwrap();
+        conn.last_insert_rowid()
+    }
+    fn failure(conn:&Connection,run:i64,key:&str,state:Option<(i64,i64)>,error:&str)->i64{
+        crate::scan_history::record(conn,run,key,state,"analysis_failed",None,Some(&anyhow::anyhow!("{}",error))).unwrap()
+    }
+    #[test]
+    fn exact_benefit_selection_rejects_stale_superseded_and_already_attempted_evidence(){
+        let temp=tempfile::tempdir().unwrap();
+        let other=tempfile::tempdir().unwrap();
+        let root=temp.path();
+        let db=crate::storage::open_scan_db(Path::new(":memory:")).unwrap();
+        let keys=r#"{"genre":"g","moodtheme":"m"}"#;
+        let old=run(&db,root,keys,&backend("buffered"),&[]);
+        let partial=run(&db,root,r#"{"genre":"g"}"#,&backend("buffered"),&[]);
+        let wrong=run(&db,other.path(),keys,&backend("buffered"),&[]);
+        let patched=run(&db,root,keys,&backend("patch"),&["native-patch-streaming-v1"]);
+        let recovered=run(&db,root,keys,&backend("recovery"),&["container-recovery-v1"]);
+        let state=Some((100,42));
+        let id=failure(&db,old,"long",state,CAP);
+        failure(&db,old,"container",state,OPEN);
+        failure(&db,old,"unknown",None,CAP);
+        failure(&db,wrong,"wrong_root",state,CAP);
+        failure(&db,old,"transport",state,"Native response failed");
+        failure(&db,old,"partial",state,CAP);
+        failure(&db,partial,"partial",state,CAP);
+        failure(&db,old,"repeat",state,CAP);
+        failure(&db,patched,"repeat",state,CAP);
+        failure(&db,old,"repeat",state,CAP);
+        failure(&db,recovered,"repeat_recovery",state,OPEN);
+        failure(&db,old,"repeat_recovery",state,OPEN);
+        failure(&db,patched,"changed",Some((99,41)),CAP);
+        failure(&db,old,"changed",state,CAP);
+        failure(&db,old,"superseded",state,CAP);
+        crate::scan_history::record(&db,old,"superseded",state,"success",None,None).unwrap();
+        let ids=["genre","moodtheme"];
+        let pcm=RetrySelection::new(&backend("pcm"),root,None).unwrap();
+        assert_eq!(pcm.evidence(&db,"long",&ids).unwrap(),Some(RetryEvidence{attempt_id:id,state:state.unwrap()}));
+        assert!(pcm.evidence(&db,"changed",&ids).unwrap().is_some());
+        for key in ["container","unknown","wrong_root","transport","partial","repeat","superseded","new"]{
+            assert_eq!(pcm.evidence(&db,key,&ids).unwrap(),None,"{key}");
+        }
+        let recover=RetrySelection::new(&backend("recovery"),root,None).unwrap();
+        assert!(recover.evidence(&db,"container",&ids).unwrap().is_some());
+        assert_eq!(recover.evidence(&db,"repeat_recovery",&ids).unwrap(),None);
+        assert_eq!(recover.evidence(&db,"long",&ids).unwrap(),None);
+        assert!(RetrySelection::new(&backend("buffered"),root,None).is_err());
+        assert!(RetrySelection::new(&BackendChoice::Rust,root,None).is_err());
+        // Packet recovery remains report-only.
+        assert!(!RULES.iter().find(|r|r.id=="packet-recovery-v1").unwrap().available);
+    }
+
     #[test]
     fn report_excludes_superseded_partial_unknown_and_already_attempted_failures(){
         let conn=Connection::open_in_memory().unwrap();
@@ -168,6 +356,8 @@ mod tests{
             (6,"unknown",1,"analysis_failed",None),
             (7,"recovered",1,"analysis_failed",Some(100)),
             (8,"applied",3,"analysis_failed",Some(100)),
+            (9,"already_retried",3,"analysis_failed",Some(100)),
+            (10,"already_retried",1,"analysis_failed",Some(100)),
         ] {
             conn.execute("INSERT INTO analysis_attempts VALUES(?1,?2,?3,?4,?5,1,?6)",
                 rusqlite::params![i,run,key,outcome,size,error]).unwrap();
@@ -176,7 +366,7 @@ mod tests{
         let cohort=plan.cohorts.iter().find(|c|c.rule.id=="native-streaming-v1").unwrap();
         assert_eq!(cohort.potential_tracks,1);
         assert_eq!(cohort.track_keys.as_ref().unwrap(),&vec!["eligible".to_owned()]);
-        assert_eq!(plan.executable_improvements,0);
+        assert_eq!(plan.executable_improvements,2);
         assert!(!plan.automatic_reanalysis);
     }
 }
