@@ -160,6 +160,8 @@ def historical_recipe(settings, keys, head, model):
 
 
 def extract(path, historical=None):
+    if historical is not None:
+        validate_historical(historical)
     path = closed_db(path)
     before = file_hash(path)
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as conn:

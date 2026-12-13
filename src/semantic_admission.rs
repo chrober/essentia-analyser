@@ -622,6 +622,51 @@ mod tests{
     }
 
     #[test]
+    fn historical_admission_requires_explicit_pinned_original_settings_and_complete_links(){
+        let dir=tempfile::tempdir().unwrap();
+        let audio=b"historical audio";let path=dir.path().join("song.mp3");
+        fs::write(&path,audio).unwrap();let state=crate::batch::file_stat(&path).unwrap();
+        let mut p=fixture_policy(audio);
+        let conn=crate::storage::open_scan_db(Path::new(":memory:")).unwrap();
+        populate(&conn,&p,"song.mp3",state,audio,false);
+        let raw:String=conn.query_row("SELECT settings_json FROM analysis_runs",[],|r|r.get(0)).unwrap();
+        let mut settings:serde_json::Value=serde_json::from_str(&raw).unwrap();
+        settings.as_object_mut().unwrap().remove("analysis_recipe");
+        settings["model_profiles"]=serde_json::Value::Array(HEADS.iter().map(|(id,_,_)|{
+            let m=&p.source.profiles[*id];let i=&p.source.identity;
+            serde_json::json!({"model_id":id,"model_key":i.keys[*id],"labels":i.label_order[*id],
+                "embedding_model":m.embedding,"classification_model":m.classifier,
+                "models_sha256":m.hashes,"aggregation":m.aggregation,"output_type":"sigmoid"})
+        }).collect());
+        let old=settings.to_string();
+        conn.execute("UPDATE analysis_runs SET settings_json=?1",[&old]).unwrap();
+        let file=dir.path().join("policy.json");
+        let a=Admission::load(&file,&write_policy(&file,&p)).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        p.source.historical=Some(Historical{schema:"essentia-historical-recipe-evidence-v1".into(),
+            source_commit:"a".repeat(40),library_sha256:"b".repeat(64),
+            executable_sha256:p.source.identity.executable_sha256.clone(),
+            run_settings_sha256:vec![hash(old.as_bytes())]});
+        let a=Admission::load(&file,&write_policy(&file,&p)).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
+        conn.execute("UPDATE analysis_runs SET settings_json=settings_json || ' '",[]).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        conn.execute("UPDATE analysis_runs SET settings_json=?1",[&old]).unwrap();
+        conn.execute("DELETE FROM feature_attempt_links WHERE model_id='genre'",[]).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        // Even a re-pinned record cannot change the actual label order.
+        conn.execute("INSERT INTO feature_attempt_links VALUES('song.mp3','genre',1)",[]).unwrap();
+        settings["model_profiles"][0]["labels"].as_array_mut().unwrap().reverse();
+        let changed=settings.to_string();
+        conn.execute("UPDATE analysis_runs SET settings_json=?1",[&changed]).unwrap();
+        p.source.historical.as_mut().unwrap().run_settings_sha256=vec![hash(changed.as_bytes())];
+        let a=Admission::load(&file,&write_policy(&file,&p)).unwrap();
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        p.target.historical=p.source.historical.clone();
+        assert!(Admission::load(&file,&write_policy(&file,&p)).is_err());
+    }
+
+    #[test]
     fn pinned_policy_checks_source_and_target_provenance_and_scope(){
         let dir=tempfile::tempdir().unwrap();
         let audio=b"original audio";
