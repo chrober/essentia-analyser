@@ -1369,6 +1369,16 @@ fn admission_summary(admission:Option<&crate::semantic_admission::Admission>)->O
     admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),member_policy_sha256s:p.member_pins(),admitted_tracks:0,withheld_tracks:0})
 }
 
+fn withheld_relocation(track:&str,summary:&mut ScanSummary,progress:&mut ScanProgress)->bool{
+    if !summary.track_reconciliation.as_ref().is_some_and(|r|r.withheld_destinations.contains(track)){
+        return false
+    }
+    summary.semantic_admission.as_mut().expect("admission summary").withheld_tracks+=1;
+    summary.retained_unverified+=1;
+    progress.detail(format_args!("WITHHELD UNVERIFIED RELOCATION {track}"));
+    true
+}
+
 fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
     admission:Option<&crate::semantic_admission::Admission>,track:&str,state:(i64,i64),
     summary:&mut ScanSummary,progress:&mut ScanProgress)->Result<bool>{
@@ -1574,6 +1584,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             }
         };
         if !retry_stat_matches(evidence,state,&track,&mut summary,progress){continue}
+        if withheld_relocation(&track,&mut summary,progress){continue}
         if options.dry_run {
             if let Some(report)=summary.track_reconciliation.as_ref() {
                 if let Some(expected)=report.planned.get(&track){
@@ -1910,6 +1921,7 @@ fn scan_parallel(
                 }
             };
             if !retry_stat_matches(evidence,state,&track,&mut summary,progress){continue}
+            if withheld_relocation(&track,&mut summary,progress){continue}
             if handle_admission(Some(&conn),&options,admission,&track,state,&mut summary,progress)?{continue}
             if options.reanalyse.is_none() {
                 let decision = incremental_decision(

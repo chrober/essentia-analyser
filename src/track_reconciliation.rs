@@ -37,12 +37,15 @@ pub struct MoveReport {
     pub matched_feature_rows: usize,
     pub moved_tracks: usize,
     pub admitted_matches: usize,
+    pub withheld_admission_matches: usize,
     pub ambiguous_hash_groups: usize,
     pub retained_unverified_tracks: usize,
     #[serde(skip)]
     pub planned: BTreeMap<String,(i64,i64)>,
     #[serde(skip)]
     pub planned_admitted: BTreeSet<String>,
+    #[serde(skip)]
+    pub withheld_destinations: BTreeSet<String>,
     #[serde(skip)]
     pub protected: BTreeSet<String>,
 }
@@ -283,6 +286,12 @@ fn inner(conn:&Connection,root:&Path,tracks:&[String],requested:&BTreeMap<String
         if !valid {
             report.protected.insert(old_key.clone());
             report.retained_unverified_tracks+=1;
+            // Do not silently replace an unresolved older-profile relocation
+            // by analysing its destination as a new independent identity.
+            if admission.is_some() && exact!=*requested{
+                report.withheld_admission_matches+=1;
+                report.withheld_destinations.insert(candidate.key.clone());
+            }
             continue;
         }
         if !missing_cleanup::confirmed_missing(&root_real,old_key)? {
