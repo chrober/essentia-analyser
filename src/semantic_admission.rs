@@ -469,6 +469,94 @@ mod tests{
         let bytes=serde_json::to_vec(p).unwrap();fs::write(path,&bytes).unwrap();hash(&bytes)
     }
 
+    fn distinct_source(p:&Policy,worker:&str,exe:&str)->Policy{
+        let mut p=p.clone();
+        p.source.identity.executable_sha256=exe.repeat(64);
+        p.source.sha256="6".repeat(64);
+        for (id,m) in &mut p.source.profiles{
+            m.hashes.insert(WORKER.into(),worker.repeat(64));
+            p.source.identity.keys.insert(id.clone(),m.key().unwrap());
+        }
+        let i=&mut p.source.identity;
+        i.recipe_key=digest(&(1,PIPELINE_REVISION,&i.keys,&i.label_order,i.threads,&i.improvements)).unwrap();
+        p
+    }
+
+    fn bundle_value(policies:&[&Policy])->serde_json::Value{
+        let entries=policies.iter().map(|p|{
+            let json=serde_json::to_string(p).unwrap();
+            serde_json::json!({"sha256":hash(json.as_bytes()),"json":json})
+        }).collect::<Vec<_>>();
+        serde_json::json!({"schema":"essentia-runtime-admission-bundle-v1","policies":entries})
+    }
+
+    fn write_bundle(path:&Path,bundle:&serde_json::Value)->String{
+        let bytes=serde_json::to_vec(bundle).unwrap();fs::write(path,&bytes).unwrap();hash(&bytes)
+    }
+
+    #[test]
+    fn bundle_requires_independent_pins_and_identical_target_and_distinct_sources(){
+        let dir=tempfile::tempdir().unwrap();
+        let file=dir.path().join("bundle.json");
+        let p=fixture_policy(b"audio");
+        let q=distinct_source(&p,"9","8");
+        let mut q_other_cohort=q.clone();q_other_cohort.target.sha256="7".repeat(64);
+        let bundle=bundle_value(&[&p,&q_other_cohort]);
+        let pin=write_bundle(&file,&bundle);
+        let a=Admission::load(&file,&pin).unwrap();
+        assert_eq!(a.member_pins().len(),2);
+        assert!(Admission::load(&file,&"0".repeat(64)).is_err());
+
+        let mut tampered=bundle.clone();tampered["policies"][1]["sha256"]="0".repeat(64).into();
+        assert!(Admission::load(&file,&write_bundle(&file,&tampered)).is_err());
+        let mut wrong=q.clone();wrong.target.identity.executable_sha256="7".repeat(64);
+        assert!(Admission::load(&file,&write_bundle(&file,&bundle_value(&[&p,&wrong]))).is_err());
+        let mut duplicate=p.clone();duplicate.review_sha256="5".repeat(64);
+        assert!(Admission::load(&file,&write_bundle(&file,&bundle_value(&[&p,&duplicate]))).is_err());
+        assert!(Admission::load(&file,&write_bundle(&file,&bundle_value(&[&p]))).is_err());
+        let mut nested=bundle.clone();
+        let json=serde_json::to_string(&bundle).unwrap();
+        nested["policies"][1]=serde_json::json!({"sha256":hash(json.as_bytes()),"json":json});
+        assert!(Admission::load(&file,&write_bundle(&file,&nested)).is_err());
+    }
+
+    #[test]
+    fn bundle_admits_whole_producing_policies_not_a_union_of_head_scopes(){
+        let dir=tempfile::tempdir().unwrap();
+        let audio=b"original audio";
+        let path=dir.path().join("song.mp3");fs::write(&path,audio).unwrap();
+        let state=crate::batch::file_stat(&path).unwrap();
+        let p=fixture_policy(audio);
+        let q=distinct_source(&p,"9","8");
+        // Same model keys, different producing executable: independent review.
+        let mut r=p.clone();r.source.identity.executable_sha256="7".repeat(64);
+        r.source.sha256="5".repeat(64);
+        r.observed_content=vec![member(b"other audio",false)];
+        let file=dir.path().join("bundle.json");
+        let pin=write_bundle(&file,&bundle_value(&[&r,&q,&p]));
+        let a=Admission::load(&file,&pin).unwrap();
+        let conn=crate::storage::open_scan_db(Path::new(":memory:")).unwrap();
+        populate(&conn,&p,"a.mp3",state,audio,false);
+        populate(&conn,&q,"b.mp3",state,audio,false);
+        populate(&conn,&r,"c.mp3",state,audio,false);
+        a.check_db(&conn).unwrap();
+        assert_eq!(a.evaluate(&conn,"a.mp3",&path,state).unwrap(),Decision::Admitted);
+        assert_eq!(a.evaluate(&conn,"b.mp3",&path,state).unwrap(),Decision::Admitted);
+        assert_eq!(a.evaluate(&conn,"c.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"new.mp3",&path,state).unwrap(),Decision::NotApplicable);
+        // All head keys are known, but their mixed pair is not approved.
+        conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE track_file='a.mp3' AND model_id='genre'",
+            [&q.source.identity.keys["genre"]]).unwrap();
+        a.check_db(&conn).unwrap();
+        assert_eq!(a.evaluate(&conn,"a.mp3",&path,state).unwrap(),Decision::Withheld);
+        // A -> B and B -> target cannot be used as A -> target.
+        let mut intermediary=p.clone();intermediary.target=q.source.clone();
+        assert!(Admission::load(&file,&write_bundle(&file,&bundle_value(&[&intermediary,&q]))).is_err());
+        // Removing the only direct approval for B makes its keys unknown.
+        let pin=write_policy(&file,&p);
+        assert!(Admission::load(&file,&pin).unwrap().check_db(&conn).is_err());
+    }
+
     #[test]
     fn pinned_policy_checks_source_and_target_provenance_and_scope(){
         let dir=tempfile::tempdir().unwrap();
@@ -546,9 +634,15 @@ mod tests{
         }
         let registry=dir.path().join("registry.json");
         fs::write(&registry,serde_json::json!({"schema_version":2,"models":descriptors}).to_string()).unwrap();
-        let file=dir.path().join("policy.json");let pin=write_policy(&file,&p);
+        let q=distinct_source(&p,"9","8");
+        let other_path=music.join("other.mp3");fs::write(&other_path,audio).unwrap();
+        let other_state=crate::batch::file_stat(&other_path).unwrap();
+        let file=dir.path().join("policy.json");let pin=write_bundle(&file,&bundle_value(&[&p,&q]));
         let db=dir.path().join("features.db");
-        let conn=crate::storage::open_scan_db(&db).unwrap();populate(&conn,&p,"song.mp3",state,audio,false);drop(conn);
+        let conn=crate::storage::open_scan_db(&db).unwrap();
+        populate(&conn,&p,"song.mp3",state,audio,false);
+        populate(&conn,&q,"other.mp3",other_state,audio,false);
+        drop(conn);
         let backend=BackendChoice::Essentia{executable:PathBuf::from("nonexistent-worker-fixture"),
             worker_sha256:"b".repeat(64),deployment_sha256:Some("d".repeat(64)),timeout_seconds:900,
             decoder_policy:Some(DecoderPolicy::Accept),container_recovery:false,patch_streaming:true,pcm_streaming:false};
@@ -567,14 +661,15 @@ mod tests{
         if crate::parallel::available_worker_capacity()>=2{modes.push((2,false))}
         for (workers,dry_run) in modes{
             let summary=serde_json::to_value(features::scan(make_options(workers,dry_run,true),&mut progress).unwrap()).unwrap();
-            assert_eq!(summary["semantic_admission"]["admitted_tracks"],1);
+            assert_eq!(summary["semantic_admission"]["admitted_tracks"],2);
+            assert_eq!(summary["semantic_admission"]["member_policy_sha256s"].as_array().unwrap().len(),2);
             assert_eq!(summary["semantic_admission"]["withheld_tracks"],0);
-            assert_eq!(summary["up_to_date"],1);assert_eq!(summary["pending"],0);
+            assert_eq!(summary["up_to_date"],2);assert_eq!(summary["pending"],0);
             assert_eq!(summary["analyzed"],0);assert_eq!(summary["model_sessions_initialized"],false);
             if dry_run{assert_eq!(before,fs::read(&db).unwrap())}
             let conn=crate::storage::open_scan_db(&db).unwrap();
-            assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-            assert_eq!(conn.query_row("SELECT model_key FROM feature_tracks WHERE model_id='genre'",[],|r|r.get::<_,String>(0)).unwrap(),p.source.identity.keys["genre"]);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+            assert_eq!(conn.query_row("SELECT model_key FROM feature_tracks WHERE track_file='song.mp3' AND model_id='genre'",[],|r|r.get::<_,String>(0)).unwrap(),p.source.identity.keys["genre"]);
         }
         let mut changed=p.clone();changed.target.identity.executable_sha256="7".repeat(64);
         let wrong_pin=write_policy(&file,&changed);

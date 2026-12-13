@@ -167,6 +167,41 @@ the reviewed target, so a new runtime-capable build must be included in
 the paired validation. A policy from the older validation executable
 cannot be reused merely because its model keys match.
 
+### Multiple independently reviewed source profiles
+
+A single policy is still accepted. To use multiple direct approvals in the
+same scan, package 2–16 individually compiled policy files:
+
+    python scripts/review_profile_admission.py bundle --member A-to-target.json <trusted-A-pin> --member B-to-target.json <trusted-B-pin> --source-root cohort --output runtime-bundle.json
+
+This command preserves the exact UTF-8 bytes and SHA-256 of every member.
+It checks each independently supplied pin, requires one common exact target
+identity and model metadata, and creates a new file exclusively. Different
+target cohort DB digests are permitted. It is packaging, not evidence review:
+keep every original review/evidence and independently trust each member
+before authorizing the resulting bundle digest. The scanner revalidates the
+outer pin and every member's own pin, schema, recipe, model fingerprints
+and scopes. Nested bundles, duplicate source identities and mixed targets
+are rejected. Bounds: 4 MiB per policy, 32 MiB for the bundle. Pass the bundle
+file and its independently trusted digest using the same two scanner flags.
+
+For the global database gate, the allowed exact model keys are the union
+of the reviewed source keys and common target keys. For a particular track,
+one complete policy must cover both heads and their single producing
+attempt. Policies with identical model keys but different producing
+executable/recipe identities may coexist; actual producing provenance
+determines which is applicable. A mixed-head pair or scope assembled across
+policies is never admitted. No reverse or transitive grant is inferred.
+For duplicate source identities, create one explicitly reviewed policy
+rather than unioning independent scopes. The summary includes the outer
+policy/bundle digest and member_policy_sha256s.
+
+This extension does not add container recovery to reviewable transitions:
+the existing parity evidence contract excludes recovery diagnostics. A
+recovered result requires a separate content-bound validation/review
+extension before it can be admitted to a streaming target. No such
+approval is inferred from this bundle capability.
+
 The scanner requires schema v4, a source-root scan (filesystem or manifest),
 and both exact requested heads. It rejects unrelated stored fingerprints,
 mismatched stored model metadata, wrong target executable/recipe/native
