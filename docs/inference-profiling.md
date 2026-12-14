@@ -1,0 +1,12 @@
+# Opt-in inference profiling (stage 2)
+
+For standalone read-only probes use `analyze-features ... --json --profile-inference`. The flag requires JSON and conflicts with database persistence. The default report omits the optional field; schema 3 and model/recipe identity stay unchanged. No global setting, no new model, execution provider, session or batching policy. No changes to streaming or f64 patch accumulation order.
+
+`inference_profile.schema_version = 1` contains:
+- `encoder`: shared EffNet calls and host elapsed seconds for TensorRef input wrapping, Session.run, output selection/extraction and vector copy.
+- `heads`: keyed by registry model ID, the same fields for each selected classifier (genre, moodtheme, other registered heads).
+- `patch_aggregation_seconds`: patchwise f64 accumulation, including optional song embedding accumulation when enabled internally.
+
+Each model's calls should equal patches_analyzed at batch size 1. Counters are track-local, no per-patch allocation of diagnostic records or trace file. No additional clock reads when disabled. Extra conditional code remains and must be measured. Session.run includes host call overhead and internal runtime work; it is not CPU time, a kernel trace or a count of memory allocations. Phase totals need not equal existing inference_seconds: time between scopes, output destruction, counter updates and instrumentation overhead remain in the enclosing timer. Session initialization still has its original combined model_load_seconds; operator profiling and per-session initialization breakdown remain later diagnostics.
+
+Qualification: build a private candidate on both platforms with the pinned B0 toolchains and existing native worker/runtime recipe. Verify the candidate build identity; compare B0 versus candidate off, then candidate off versus on, with identical frozen quick inputs, paired/interleaved repeated runs and start/end temperature/load. Assert optional field absent off, present on, finite nonnegative times, correct call counts, same source and patch counts, same decoder diagnostics, unchanged model keys and bit-identical float32 scores versus same-platform B0. A newly built scanner is not automatically byte-identical to B0. Separate build effects from profiling overhead. Never use these timings alone to admit new profiles or approve native binary distribution. Measure longer persistent-session workload separately before broad throughput conclusions.
