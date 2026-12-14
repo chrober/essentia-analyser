@@ -52,11 +52,11 @@ pub(crate) fn ffmpeg_pcm_mono_16k(input: &Path) -> Result<Vec<f32>> {
     // FFmpeg only decodes to float PCM at the *native* sample rate.
     // Probe stream metadata once to avoid FFmpeg's different default
     // channel weights and its incompatible sample-rate conversion.
-    let probe = ProcessCommand::new("ffprobe")
+    let probe = crate::cpu_budget::checked_output(ProcessCommand::new("ffprobe")
         .args(["-v", "error", "-select_streams", "a:0",
                "-show_entries", "stream=sample_rate,channels", "-of", "json"])
-        .arg(input).output()
-        .context("ffprobe not found; install the full FFmpeg distribution")?;
+        .arg(input))
+        .context("ffprobe execution failed; install the full FFmpeg distribution")?;
     if !probe.status.success() {
         bail!("ffprobe failed: {}", String::from_utf8_lossy(&probe.stderr));
     }
@@ -68,13 +68,12 @@ pub(crate) fn ffmpeg_pcm_mono_16k(input: &Path) -> Result<Vec<f32>> {
     if input_rate == 0 || !(1..=2).contains(&channels) {
         bail!("Unsupported input audio layout: {channels} channels, {input_rate} Hz");
     }
-    let output = ProcessCommand::new("ffmpeg")
+    let output = crate::cpu_budget::checked_output(ProcessCommand::new("ffmpeg")
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
         .arg(input)
         .args(["-map", "0:a:0", "-vn", "-acodec", "pcm_f32le",
-               "-f", "f32le", "pipe:1"])
-        .output()
-        .context("FFmpeg not found; install FFmpeg and add it to PATH")?;
+               "-f", "f32le", "pipe:1"]))
+        .context("FFmpeg execution failed; install FFmpeg and add it to PATH")?;
     if !output.status.success() {
         bail!("FFmpeg failed: {}", String::from_utf8_lossy(&output.stderr));
     }

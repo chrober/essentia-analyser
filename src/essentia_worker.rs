@@ -488,6 +488,7 @@ impl EssentiaWorker {
         let mut io = ChildIo { child, input: None, output: None, hello_pending: false };
         crate::resources::register_native_child(io.child.id());
         crate::parallel::verify_native_child_priority(&io.child)?;
+        crate::cpu_budget::verify_child(&io.child)?;
         crate::resources::record_native_child_priority(&io.child);
         let mut input = io.child.stdin.take().context("Native worker stdin missing")?;
         let mut output = io.child.stdout.take().context("Native worker stdout missing")?;
@@ -573,6 +574,7 @@ impl EssentiaWorker {
         let mut io = ChildIo { child, input: None, output: None, hello_pending: false };
         crate::resources::register_native_child(io.child.id());
         crate::parallel::verify_native_child_priority(&io.child)?;
+        crate::cpu_budget::verify_child(&io.child)?;
         crate::resources::record_native_child_priority(&io.child);
         let mut input = io.child.stdin.take().context("Native worker stdin missing")?;
         let mut output = io.child.stdout.take().context("Native worker stdout missing")?;
@@ -648,7 +650,8 @@ impl EssentiaWorker {
         let mut child = command.spawn().with_context(|| format!(
             "Failed to launch native Essentia worker {}", self.executable.display()
         ))?;
-        if let Err(err) = crate::parallel::verify_native_child_priority(&child) {
+        if let Err(err) = crate::parallel::verify_native_child_priority(&child)
+            .and_then(|_|crate::cpu_budget::verify_child(&child)) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(err);
@@ -699,6 +702,7 @@ impl EssentiaWorker {
         }
         self.start()?;
         let mut io = self.child.take().context("Missing Essentia worker")?;
+        crate::cpu_budget::verify_child(&io.child)?;
         let input = io.input.take().context("Native worker input missing")?;
         let output = io.output.take().context("Native worker output missing")?;
         let initial = io.hello_pending;

@@ -21,3 +21,7 @@ ureq = { version = "=3.4.2", default-features = false }
 
 # Already locked transitively; private RAII recovery files.
 tempfile = "=3.27.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already locked transitively; use the platform affinity API.
+libc = "=0.2.191"
