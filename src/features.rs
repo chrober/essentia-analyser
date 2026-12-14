@@ -723,6 +723,14 @@ struct AdmissionSummary {
     member_policy_sha256s:Vec<String>,
     admitted_tracks:usize,
     withheld_tracks:usize,
+    withheld_reasons:std::collections::BTreeMap<&'static str,usize>,
+}
+
+impl AdmissionSummary{
+    fn withhold(&mut self,reason:crate::semantic_admission::WithheldReason){
+        self.withheld_tracks+=1;
+        *self.withheld_reasons.entry(reason.as_str()).or_default()+=1;
+    }
 }
 
 impl ScanSummary {
@@ -1366,16 +1374,17 @@ fn scan_profile_gate(conn:&Connection,profiles:&[Profile],options:&ScanOptions<'
 }
 
 fn admission_summary(admission:Option<&crate::semantic_admission::Admission>)->Option<AdmissionSummary>{
-    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),member_policy_sha256s:p.member_pins(),admitted_tracks:0,withheld_tracks:0})
+    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),member_policy_sha256s:p.member_pins(),admitted_tracks:0,withheld_tracks:0,withheld_reasons:Default::default()})
 }
 
 fn withheld_relocation(track:&str,summary:&mut ScanSummary,progress:&mut ScanProgress)->bool{
     if !summary.track_reconciliation.as_ref().is_some_and(|r|r.withheld_destinations.contains(track)){
         return false
     }
-    summary.semantic_admission.as_mut().expect("admission summary").withheld_tracks+=1;
+    let reason=crate::semantic_admission::WithheldReason::UnverifiedRelocation;
+    summary.semantic_admission.as_mut().expect("admission summary").withhold(reason);
     summary.retained_unverified+=1;
-    progress.detail(format_args!("WITHHELD UNVERIFIED RELOCATION {track}"));
+    progress.detail(format_args!("WITHHELD UNVERIFIED [{}] {track}",reason.as_str()));
     true
 }
 
@@ -1396,10 +1405,10 @@ fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
             progress.detail(format_args!("ADMITTED COMPATIBLE {track}"));
             Ok(true)
         }
-        Decision::Withheld=>{
-            summary.semantic_admission.as_mut().expect("admission summary").withheld_tracks+=1;
+        Decision::Withheld(reason)=>{
+            summary.semantic_admission.as_mut().expect("admission summary").withhold(reason);
             summary.retained_unverified+=1;
-            progress.detail(format_args!("WITHHELD INCOMPATIBLE {track}"));
+            progress.detail(format_args!("WITHHELD UNVERIFIED [{}] {track}",reason.as_str()));
             Ok(true)
         }
     }
