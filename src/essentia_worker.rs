@@ -914,6 +914,28 @@ mod tests {
         assert!(read_response(&mut Cursor::new(response(0, 1, &bad)), None).is_err());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_linux_bundle_uses_checked_loader_for_all_native_modes() {
+        let Some(exe) = std::env::var_os("ESSENTIA_LINUX_DEPLOYMENT_FIXTURE") else { return };
+        let exe = PathBuf::from(exe).canonicalize().unwrap();
+        let checked = BackendChoice::from_cli("essentia", Some(&exe), 900).unwrap();
+        let observed = crate::linux_deployment::verify(&exe).unwrap();
+        assert_eq!(checked.deployment_hash(),
+            observed["observed_deployment_sha256"].as_str());
+        let make = || EssentiaWorker::with_timeout(exe.clone(), Duration::from_secs(10))
+            .with_verified_deployment(true);
+        let mut buffered = make();
+        assert_eq!(buffered.analyze(Path::new("good-one.wav"), None).unwrap().patches.len(), 1);
+        let mut guarded = make().with_decoder_policy(Some(DecoderPolicy::Accept));
+        assert_eq!(guarded.analyze(Path::new("good-one.wav"), None).unwrap().patches.len(), 1);
+        for pcm in [false, true] {
+            let mut stream = make().with_decoder_policy(Some(DecoderPolicy::Accept))
+                .with_patch_streaming(!pcm).with_pcm_streaming(pcm);
+            assert_eq!(stream.analyze_stream(Path::new("ok.wav"), Some(1), |_| Ok(())).unwrap().count, 1);
+        }
+    }
+
     #[test]
     fn child_protocol_reuses_and_restarts_real_process() {
         let Some(exe) = std::env::var_os("ESSENTIA_IPC_FIXTURE_EXE") else {
