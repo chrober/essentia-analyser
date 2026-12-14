@@ -17,6 +17,9 @@ pub(crate) enum Variant {
     /// Windows only: actual file identity and final path from one reopened handle.
     #[cfg(windows)]
     HandleIdentity,
+    /// Windows only: explicit legacy 64-bit index diagnostic; not a fallback.
+    #[cfg(windows)]
+    LegacyIdentity,
 }
 
 #[derive(Deserialize)]
@@ -94,8 +97,8 @@ fn run_manifest(root: &Path, manifest: &Manifest, variant: Variant) -> Result<Pr
         limitations: [
             "Diagnostic source guard only; no SQLite, profile validation or admission.",
             "Planned byte budget assumes stable source size; logical bytes are not measured NAS traffic.",
-            "Coalesced and handle-identity candidates have fewer independent path observations; no variant is an atomic snapshot.",
-            "Handle-identity variant requires usable Windows FileIdInfo and normalized handle path support; unsupported queries fail.",
+            "Coalesced and identity candidates have fewer independent path observations; no variant is an atomic snapshot.",
+            "Handle-identity and legacy-identity require their explicitly selected Windows identity API and normalized handle path support; no fallback.",
         ],
     };
     for t in &manifest.tracks {
@@ -116,6 +119,8 @@ fn run_manifest(root: &Path, manifest: &Manifest, variant: Variant) -> Result<Pr
             Variant::Coalesced => source_guard::probe_coalesced_hash(&path, state, &t.sha256, &mut metrics)?,
             #[cfg(windows)]
             Variant::HandleIdentity => source_guard::probe_handle_identity_hash(&path, state, &t.sha256, &mut metrics)?,
+            #[cfg(windows)]
+            Variant::LegacyIdentity => source_guard::probe_legacy_identity_hash(&path, state, &t.sha256, &mut metrics)?,
         };
         report.source_guard_seconds += at.elapsed().as_secs_f64();
         if matches { report.matches += 1; } else { report.mismatches += 1; }
@@ -157,6 +162,33 @@ mod tests {
         assert_eq!(value["operations"]["path_metadata"]["calls"], 0);
         manifest.tracks[0].sha256 = "0".repeat(64);
         let report = run_manifest(dir.path(), &manifest, Variant::HandleIdentity).unwrap();
+        assert_eq!(report.mismatches, 1);
+        assert_eq!(report.matches, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_identity_variant_reports_explicit_api_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        fs::write(&path, b"fixture").unwrap();
+        let (file_size, modified_ns) = batch::file_stat(&path).unwrap();
+        let mut manifest = Manifest { tracks: vec![Track {
+            track: "song.mp3".into(), file_size, modified_ns,
+            sha256: crate::sha256_file(&path).unwrap(),
+        }] };
+        let report = run_manifest(dir.path(), &manifest, Variant::LegacyIdentity).unwrap();
+        assert_eq!(report.matches, 1);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(report.bytes_read, 7);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["variant"], "legacy_identity");
+        for (op,calls) in [("open",1),("identity_open",1),("handle_metadata",3),
+            ("file_identity",2),("handle_final_path",1),("canonicalize",1),("path_metadata",0)] {
+            assert_eq!(value["operations"][op]["calls"],calls);
+        }
+        manifest.tracks[0].sha256 = "0".repeat(64);
+        let report = run_manifest(dir.path(), &manifest, Variant::LegacyIdentity).unwrap();
         assert_eq!(report.mismatches, 1);
         assert_eq!(report.matches, 0);
     }
