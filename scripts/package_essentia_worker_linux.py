@@ -276,6 +276,31 @@ def loader_list(directory, m):
                 "--list", directory / m["worker_executable"]])
 
 
+def loader_object_lines(text, arch):
+    """Normalize a narrowly defined trusted glibc trace presentation.
+
+    Actual Bookworm ARM64 --list output contains a leading address-only
+    record AND a named vDSO. Do not equate the two or hide named objects.
+    All manifest and actual file-backed closure checks still apply.
+    """
+    vdso_seen = False
+    first = True
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if arch == "aarch64" and re.fullmatch(r"\(0x[0-9a-fA-F]+\)", line):
+            require(first, "Unexpected non-leading anonymous loader record")
+            first = False
+            continue
+        first = False
+        if re.fullmatch(r"linux-vdso\.so\.1\s+\(0x[0-9a-fA-F]+\)", line):
+            require(not vdso_seen, "Duplicate loader pseudo-object")
+            vdso_seen = True
+            continue
+        yield line
+
+
 def verify_loader(directory):
     """Report actual target loader closure; not a runtime dlopen attestation."""
     directory = directory.resolve(strict=True)
@@ -284,12 +309,7 @@ def verify_loader(directory):
     loader = Path(m["interpreter"])
     expected = set(m["files"]) - {m["worker_executable"]}
     bundled, host = set(), {}
-    for line in loader_list(directory, m).splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if re.fullmatch(r"linux-vdso\.so\.1\s+\(0x[0-9a-fA-F]+\)", line):
-            continue
+    for line in loader_object_lines(loader_list(directory, m), arch):
         match = re.fullmatch(r"(\S+)\s+=>\s+(.+)\s+\(0x[0-9a-fA-F]+\)", line)
         if match:
             name, path = match.groups()

@@ -8,9 +8,30 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import package_essentia_worker_linux as pack
+
+
+class LoaderOutputTests(unittest.TestCase):
+    def test_named_and_anonymous_kernel_objects(self):
+        mapped = "libc.so.6 => /lib/libc.so.6 (0x1234)"
+        named = "linux-vdso.so.1 (0x0000ff42)\n" + mapped
+        anonymous = "(0x0000ff42)\n" + mapped
+        self.assertEqual(list(pack.loader_object_lines(named, "aarch64")), [mapped])
+        self.assertEqual(list(pack.loader_object_lines(named, "x86_64")), [mapped])
+        self.assertEqual(list(pack.loader_object_lines(anonymous, "aarch64")), [mapped])
+        self.assertEqual(list(pack.loader_object_lines(anonymous, "x86_64")), anonymous.splitlines())
+        self.assertEqual(list(pack.loader_object_lines("(0x1)\n" + named, "aarch64")), [mapped])
+        for bad in ("(0x1)\n(0x2)", "linux-vdso.so.1 (0x1)\n(0x2)", mapped + "\n(0x2)"):
+            with self.assertRaisesRegex(ValueError, "Unexpected non-leading"):
+                list(pack.loader_object_lines(bad, "aarch64"))
+        with self.assertRaisesRegex(ValueError, "Duplicate loader pseudo-object"):
+            list(pack.loader_object_lines("linux-vdso.so.1 (0x1)\nlinux-vdso.so.1 (0x2)", "aarch64"))
+        for bad in ("(0x)", "(0xg)", "(0x123) extra", "libc.so.6 => not found",
+                    "libunexpected.so (0x123)"):
+            self.assertEqual(list(pack.loader_object_lines(bad, "aarch64")), [bad])
 
 
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() in pack.ARCH,
@@ -119,6 +140,20 @@ class LinuxBundleTests(unittest.TestCase):
         library = self.bundle / "libinner.so.1"
         library.write_bytes(library.read_bytes() + b"tamper")
         self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+    def test_missing_dependency_is_not_hidden_by_pseudo_object(self):
+        self.package()
+        m, _ = pack.verify_files(self.bundle)
+        original = pack.loader_list(self.bundle, m)
+        lines = list(pack.loader_object_lines(original, platform.machine()))
+        pseudo = "(0x0000ff42)" if platform.machine() == "aarch64" else "linux-vdso.so.1 (0x1234)"
+        missing = [line for line in lines if not line.startswith("libinner.so.1 ")]
+        with patch.object(pack, "loader_list", return_value="\n".join([pseudo] + missing)):
+            with self.assertRaisesRegex(ValueError, "Loaded dependency set is incomplete"):
+                pack.verify_loader(self.bundle)
+        with patch.object(pack, "loader_list", return_value="\n".join([pseudo, "(0xg)"] + lines)):
+            with self.assertRaisesRegex(ValueError, "Unrecognized loader resolution"):
+                pack.verify_loader(self.bundle)
 
     def test_loader_environment_is_sanitized(self):
         self.package()

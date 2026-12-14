@@ -182,6 +182,38 @@ struct Evidence {
     system_files: BTreeMap<String, Entry>,
 }
 
+/// Normalize the leading address-only record observed in ARM64 glibc
+/// traces separately from the named vDSO. All file-backed objects must
+/// still pass the manifest and actual loader closure checks.
+fn loader_objects<'a>(text: &'a str, arch: &str) -> Result<Vec<&'a str>> {
+    let mut result = Vec::new();
+    let mut vdso_seen = false;
+    let mut first = true;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let anonymous = arch == "aarch64" && line.starts_with("(0x");
+        let (value, address) = if anonymous {
+            ("", &line[3..])
+        } else {
+            line.rsplit_once(" (0x").context("Unrecognized loader output")?
+        };
+        let address = address.strip_suffix(')').context("Invalid loader address")?;
+        if address.is_empty() || !address.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("Invalid loader address");
+        }
+        let value = value.trim();
+        if anonymous {
+            if !first { bail!("Unexpected non-leading anonymous loader record"); }
+        } else if value == "linux-vdso.so.1" {
+            if vdso_seen { bail!("Duplicate loader pseudo-object"); }
+            vdso_seen = true;
+        } else {
+            result.push(value);
+        }
+        first = false;
+    }
+    Ok(result)
+}
+
 pub(crate) fn verify(exe: &Path) -> Result<serde_json::Value> {
     let exe = exe.canonicalize()?;
     let dir = exe.parent().context("Missing native bundle directory")?;
@@ -197,14 +229,7 @@ pub(crate) fn verify(exe: &Path) -> Result<serde_json::Value> {
         .filter(|n| *n != &manifest.worker_executable).cloned().collect();
     let mut bundled = BTreeSet::new();
     let mut host = BTreeMap::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let (value, address) = line.rsplit_once(" (0x").context("Unrecognized loader output")?;
-        let address = address.strip_suffix(')').context("Invalid loader address")?;
-        if address.is_empty() || !address.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("Invalid loader address");
-        }
-        let value = value.trim();
-        if value == "linux-vdso.so.1" { continue; }
+    for value in loader_objects(text, std::env::consts::ARCH)? {
         let (name, path) = if let Some((n, p)) = value.split_once(" => ") {
             (n.trim(), PathBuf::from(p.trim()))
         } else {
@@ -264,5 +289,30 @@ pub(crate) fn optional_deployment_hash(exe: &Path) -> Result<Option<String>> {
             .as_str().context("Missing Linux deployment identity")?.to_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loader_pseudo_object_is_arch_specific_and_bounded() {
+        let mapped = "libc.so.6 => /lib/libc.so.6";
+        let named = format!("linux-vdso.so.1 (0x0000ff42)\n{mapped} (0x1234)");
+        let anonymous = format!("(0x0000ff42)\n{mapped} (0x1234)");
+        assert_eq!(loader_objects(&named, "aarch64").unwrap(), vec![mapped]);
+        assert_eq!(loader_objects(&named, "x86_64").unwrap(), vec![mapped]);
+        assert_eq!(loader_objects(&anonymous, "aarch64").unwrap(), vec![mapped]);
+        assert!(loader_objects(&anonymous, "x86_64").is_err());
+        assert!(loader_objects("(0x1)\n(0x2)", "aarch64").is_err());
+        assert!(loader_objects("(0x1)\nlinux-vdso.so.1 (0x2)", "aarch64").unwrap().is_empty());
+        assert_eq!(loader_objects(&format!("(0x1)\n{named}"), "aarch64").unwrap(), vec![mapped]);
+        assert!(loader_objects("linux-vdso.so.1 (0x1)\n(0x2)", "aarch64").is_err());
+        assert!(loader_objects("linux-vdso.so.1 (0x1)\nlinux-vdso.so.1 (0x2)", "aarch64").is_err());
+        for malformed in ["(0x)", "(0xg)", "(0x123) extra", "libc.so.6 => not found"] {
+            assert!(loader_objects(malformed, "aarch64").is_err(), "{malformed}");
+        }
+        // Unknown *named* objects remain visible for mandatory closure checks.
+        assert_eq!(loader_objects("libunexpected.so (0x123)", "aarch64").unwrap(), vec!["libunexpected.so"]);
     }
 }
