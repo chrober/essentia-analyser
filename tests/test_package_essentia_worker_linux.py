@@ -23,9 +23,12 @@ class LoaderOutputTests(unittest.TestCase):
         self.assertEqual(list(pack.loader_object_lines(named, "x86_64")), [mapped])
         self.assertEqual(list(pack.loader_object_lines(anonymous, "aarch64")), [mapped])
         self.assertEqual(list(pack.loader_object_lines(anonymous, "x86_64")), anonymous.splitlines())
-        for bad in ("(0x1)\n(0x2)", "(0x1)\nlinux-vdso.so.1 (0x2)"):
-            with self.assertRaisesRegex(ValueError, "Duplicate loader pseudo-object"):
+        self.assertEqual(list(pack.loader_object_lines("(0x1)\n" + named, "aarch64")), [mapped])
+        for bad in ("(0x1)\n(0x2)", "linux-vdso.so.1 (0x1)\n(0x2)", mapped + "\n(0x2)"):
+            with self.assertRaisesRegex(ValueError, "Unexpected non-leading"):
                 list(pack.loader_object_lines(bad, "aarch64"))
+        with self.assertRaisesRegex(ValueError, "Duplicate loader pseudo-object"):
+            list(pack.loader_object_lines("linux-vdso.so.1 (0x1)\nlinux-vdso.so.1 (0x2)", "aarch64"))
         for bad in ("(0x)", "(0xg)", "(0x123) extra", "libc.so.6 => not found",
                     "libunexpected.so (0x123)"):
             self.assertEqual(list(pack.loader_object_lines(bad, "aarch64")), [bad])
