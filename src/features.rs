@@ -293,10 +293,10 @@ impl FeatureEngine {
         }
         let frontend = match backend {
             BackendChoice::Rust => None,
-            BackendChoice::Essentia { executable, timeout_seconds, decoder_policy, container_recovery, patch_streaming, pcm_streaming, .. } =>
+            BackendChoice::Essentia { executable, deployment_sha256, timeout_seconds, decoder_policy, container_recovery, patch_streaming, pcm_streaming, .. } =>
                 Some(EssentiaWorker::with_timeout(
                     executable.clone(), std::time::Duration::from_secs(*timeout_seconds),
-                ).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery).with_patch_streaming(*patch_streaming).with_pcm_streaming(*pcm_streaming)),
+                ).with_verified_deployment(deployment_sha256.is_some()).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery).with_patch_streaming(*patch_streaming).with_pcm_streaming(*pcm_streaming)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
