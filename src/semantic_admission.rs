@@ -180,7 +180,44 @@ pub struct Admission{
     pub policy_sha256:String,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Decision{NotApplicable,Admitted,Withheld}
+pub enum Decision{NotApplicable,Admitted,Withheld(WithheldReason)}
+
+/// One conservative blocking reason, not a proof of numerical incompatibility.
+/// Multiple independently reviewed policies may produce different blockers.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum WithheldReason{
+    IncompleteHeads, MissingProducingAttemptLink, UnverifiedProducingEvidence,
+    SourceStatMismatch, MissingOrInconsistentRecords, ProducingRunMismatch,
+    InvalidFeatureValues, DifferentProducingAttempts, LaterFailedObservation,
+    InvalidDecoderDiagnostics, UnobservedContent, DecoderWarningOutsideScope,
+    OtherStderrOutsideScope, PatchLimitOutsideScope, HeadEvidenceMismatch,
+    SourceHashMismatch, NoMatchingPolicy, MultiplePolicyBlockers, UnverifiedRelocation,
+}
+impl WithheldReason{
+    pub fn as_str(self)->&'static str{
+        match self{
+            Self::IncompleteHeads=>"incomplete_heads",
+            Self::MissingProducingAttemptLink=>"missing_producing_attempt_link",
+            Self::UnverifiedProducingEvidence=>"unverified_producing_evidence",
+            Self::SourceStatMismatch=>"source_stat_mismatch",
+            Self::MissingOrInconsistentRecords=>"missing_or_inconsistent_records",
+            Self::ProducingRunMismatch=>"producing_run_mismatch",
+            Self::InvalidFeatureValues=>"invalid_feature_values",
+            Self::DifferentProducingAttempts=>"different_producing_attempts",
+            Self::LaterFailedObservation=>"later_failed_observation",
+            Self::InvalidDecoderDiagnostics=>"invalid_decoder_diagnostics",
+            Self::UnobservedContent=>"unobserved_content",
+            Self::DecoderWarningOutsideScope=>"decoder_warning_outside_scope",
+            Self::OtherStderrOutsideScope=>"other_stderr_outside_scope",
+            Self::PatchLimitOutsideScope=>"patch_limit_outside_scope",
+            Self::HeadEvidenceMismatch=>"head_evidence_mismatch",
+            Self::SourceHashMismatch=>"source_hash_mismatch",
+            Self::NoMatchingPolicy=>"no_matching_policy",
+            Self::MultiplePolicyBlockers=>"multiple_policy_blockers",
+            Self::UnverifiedRelocation=>"unverified_relocation",
+        }
+    }
+}
 
 impl SingleAdmission {
     fn parse(bytes:&[u8],pin:&str)->Result<Self>{
@@ -272,28 +309,49 @@ impl SingleAdmission {
                     policy:r.get(8)?,status:r.get(9)?,warnings:r.get(10)?,stderr:r.get(11)?,
                     warning_messages:r.get(12)?,other_messages:r.get(13)?,warning_omitted:r.get(14)?,other_omitted:r.get(15)?,
                 })).optional()?;
-            let Some(row)=row else{return Ok(Decision::Withheld)};
-            if !source.matches_run(&row.exe,&row.keys,&row.settings).unwrap_or(false)
-                ||row.scores.len()!=dims*4||!row.scores.chunks_exact(4).all(|v|{
-                    let x=f32::from_le_bytes(v.try_into().expect("four bytes"));x.is_finite()&&(0.0..=1.0).contains(&x)
-                })||!valid_hash(&row.hash)||row.patches<=0||attempt.is_some_and(|a|a!=row.attempt){
-                return Ok(Decision::Withheld)
+            let Some(row)=row else{
+                // Diagnose the already-rejected join without weakening it.
+                let stat_mismatch:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM feature_track_state
+                    WHERE track_file=?1 AND model_id=?2 AND model_key=?3
+                    AND (file_size<>?4 OR modified_ns<>?5))",
+                    params![track,id,source.identity.keys[id],state.0,state.1],|r|r.get(0))?;
+                return Ok(Decision::Withheld(if stat_mismatch{WithheldReason::SourceStatMismatch}
+                    else{WithheldReason::MissingOrInconsistentRecords}))
+            };
+            if !source.matches_run(&row.exe,&row.keys,&row.settings).unwrap_or(false){
+                return Ok(Decision::Withheld(WithheldReason::ProducingRunMismatch))
+            }
+            if row.scores.len()!=dims*4||!row.scores.chunks_exact(4).all(|v|{
+                let x=f32::from_le_bytes(v.try_into().expect("four bytes"));x.is_finite()&&(0.0..=1.0).contains(&x)
+            })||!valid_hash(&row.hash)||row.patches<=0{
+                return Ok(Decision::Withheld(WithheldReason::InvalidFeatureValues))
+            }
+            if attempt.is_some_and(|a|a!=row.attempt){
+                return Ok(Decision::Withheld(WithheldReason::DifferentProducingAttempts))
             }
             // Do not conceal a later failed observation for this current path.
             let later_failure:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM analysis_attempts
                 WHERE (track_file=?1 OR track_file=?3) AND attempt_id>?2 AND outcome<>'success')",
                 params![track,row.attempt,destination],|r|r.get(0))?;
-            if later_failure{return Ok(Decision::Withheld)}
-            let Some(m)=row.member(state.0,&source.identity.decoder_policy)? else{return Ok(Decision::Withheld)};
-            let approved=match self.policy.scopes[id]{
-                Scope::ObservedContentOnly=>self.policy.observed_content.contains(&m),
-                Scope::OrdinaryClean2048=>m.diagnostic_class=="clean"&&m.patches<=2048,
+            if later_failure{return Ok(Decision::Withheld(WithheldReason::LaterFailedObservation))}
+            let Some(m)=row.member(state.0,&source.identity.decoder_policy)? else{
+                return Ok(Decision::Withheld(WithheldReason::InvalidDecoderDiagnostics))
             };
-            if !approved||member.as_ref().is_some_and(|previous|previous!=&m){return Ok(Decision::Withheld)}
+            let blocker=match self.policy.scopes[id]{
+                Scope::ObservedContentOnly if !self.policy.observed_content.contains(&m)=>Some(WithheldReason::UnobservedContent),
+                Scope::OrdinaryClean2048 if m.diagnostic_class=="warned"=>Some(WithheldReason::DecoderWarningOutsideScope),
+                Scope::OrdinaryClean2048 if m.diagnostic_class!="clean"=>Some(WithheldReason::OtherStderrOutsideScope),
+                Scope::OrdinaryClean2048 if m.patches>2048=>Some(WithheldReason::PatchLimitOutsideScope),
+                _=>None,
+            };
+            if let Some(reason)=blocker{return Ok(Decision::Withheld(reason))}
+            if member.as_ref().is_some_and(|previous|previous!=&m){
+                return Ok(Decision::Withheld(WithheldReason::HeadEvidenceMismatch))
+            }
             member=Some(m);attempt=Some(row.attempt);
         }
         let member=member.context("No complete producing evidence")?;
-        Ok(if verify(&member.audio_sha256)?{Decision::Admitted}else{Decision::Withheld})
+        Ok(if verify(&member.audio_sha256)?{Decision::Admitted}else{Decision::Withheld(WithheldReason::SourceHashMismatch)})
     }
 }
 
@@ -383,7 +441,7 @@ impl Admission{
     /// bytes, not its timestamp. Do not mask later failures at either path.
     pub(crate) fn evaluate_relocation(&self,conn:&Connection,old:&str,stored_state:(i64,i64),
         new:&str,new_state:(i64,i64),proof:&SourceEvidence)->Result<Decision>{
-        if stored_state.0!=new_state.0{return Ok(Decision::Withheld)}
+        if stored_state.0!=new_state.0{return Ok(Decision::Withheld(WithheldReason::SourceStatMismatch))}
         self.evaluate_with(conn,old,stored_state,Some(new),&|hash|{
             if proof.sha256()!=hash{return Ok(false)}
             proof.verify_still_current(Some(new_state))?;
@@ -399,18 +457,31 @@ impl Admission{
         let keys=stmt.query_map([track],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_,_>>>()?;
         if keys.iter().all(|(id,key)|target.get(id)==Some(key)){return Ok(Decision::NotApplicable)}
-        if !exact_heads(&keys)||!crate::track_reconciliation::verified_links(conn,track,&["genre","moodtheme"])?{
-            return Ok(Decision::Withheld)
+        if !exact_heads(&keys){return Ok(Decision::Withheld(WithheldReason::IncompleteHeads))}
+        if !crate::track_reconciliation::verified_links(conn,track,&["genre","moodtheme"])?{
+            let links:i64=conn.query_row("SELECT COUNT(DISTINCT model_id) FROM feature_attempt_links
+                WHERE track_file=?1 AND model_id IN ('genre','moodtheme')",[track],|r|r.get(0))?;
+            return Ok(Decision::Withheld(if links<2{WithheldReason::MissingProducingAttemptLink}
+                else{WithheldReason::UnverifiedProducingEvidence}))
         }
         // Never join scopes across policies, heads or intermediary profiles.
         // Policies sharing keys but differing in producing executable/recipe
         // are independently evaluated against the actual producing run.
+        let mut blocker=None;
         for p in &self.policies{
-            if p.policy.source.identity.keys==keys&&p.evaluate(conn,track,state,destination,verify)?==Decision::Admitted{
-                return Ok(Decision::Admitted)
+            if p.policy.source.identity.keys!=keys{continue}
+            match p.evaluate(conn,track,state,destination,verify)?{
+                Decision::Admitted=>return Ok(Decision::Admitted),
+                Decision::Withheld(reason)=>{
+                    blocker=Some(match blocker{
+                        Some(previous) if previous!=reason=>WithheldReason::MultiplePolicyBlockers,
+                        _=>reason,
+                    });
+                }
+                Decision::NotApplicable=>{}
             }
         }
-        Ok(Decision::Withheld)
+        Ok(Decision::Withheld(blocker.unwrap_or(WithheldReason::NoMatchingPolicy)))
     }
 }
 
@@ -606,13 +677,13 @@ mod tests{
         a.check_db(&conn).unwrap();
         assert_eq!(a.evaluate(&conn,"a.mp3",&path,state).unwrap(),Decision::Admitted);
         assert_eq!(a.evaluate(&conn,"b.mp3",&path,state).unwrap(),Decision::Admitted);
-        assert_eq!(a.evaluate(&conn,"c.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"c.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::MultiplePolicyBlockers));
         assert_eq!(a.evaluate(&conn,"new.mp3",&path,state).unwrap(),Decision::NotApplicable);
         // All head keys are known, but their mixed pair is not approved.
         conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE track_file='a.mp3' AND model_id='genre'",
             [&q.source.identity.keys["genre"]]).unwrap();
         a.check_db(&conn).unwrap();
-        assert_eq!(a.evaluate(&conn,"a.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"a.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::UnverifiedProducingEvidence));
         // A -> B and B -> target cannot be used as A -> target.
         let mut intermediary=p.clone();intermediary.target=q.source.clone();
         assert!(Admission::load(&file,&write_bundle(&file,&bundle_value(&[&intermediary,&q]))).is_err());
@@ -642,7 +713,7 @@ mod tests{
         conn.execute("UPDATE analysis_runs SET settings_json=?1",[&old]).unwrap();
         let file=dir.path().join("policy.json");
         let a=Admission::load(&file,&write_policy(&file,&p)).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::ProducingRunMismatch));
         p.source.historical=Some(Historical{schema:"essentia-historical-recipe-evidence-v1".into(),
             source_commit:"a".repeat(40),library_sha256:"b".repeat(64),
             executable_sha256:p.source.identity.executable_sha256.clone(),
@@ -650,10 +721,10 @@ mod tests{
         let a=Admission::load(&file,&write_policy(&file,&p)).unwrap();
         assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
         conn.execute("UPDATE analysis_runs SET settings_json=settings_json || ' '",[]).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::ProducingRunMismatch));
         conn.execute("UPDATE analysis_runs SET settings_json=?1",[&old]).unwrap();
         conn.execute("DELETE FROM feature_attempt_links WHERE model_id='genre'",[]).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::MissingProducingAttemptLink));
         // Even a re-pinned record cannot change the actual label order.
         conn.execute("INSERT INTO feature_attempt_links VALUES('song.mp3','genre',1)",[]).unwrap();
         settings["model_profiles"][0]["labels"].as_array_mut().unwrap().reverse();
@@ -661,7 +732,7 @@ mod tests{
         conn.execute("UPDATE analysis_runs SET settings_json=?1",[&changed]).unwrap();
         p.source.historical.as_mut().unwrap().run_settings_sha256=vec![hash(changed.as_bytes())];
         let a=Admission::load(&file,&write_policy(&file,&p)).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::ProducingRunMismatch));
         p.target.historical=p.source.historical.clone();
         assert!(Admission::load(&file,&write_policy(&file,&p)).is_err());
     }
@@ -680,18 +751,20 @@ mod tests{
         populate(&conn,&p,"song.mp3",state,audio,false);
         a.check_db(&conn).unwrap();
         assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
+        assert_eq!(a.evaluate_with(&conn,"song.mp3",state,None,&|_|Ok(false)).unwrap(),
+            Decision::Withheld(WithheldReason::SourceHashMismatch));
         assert_eq!(a.evaluate(&conn,"new.mp3",&path,state).unwrap(),Decision::NotApplicable);
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,(state.0,state.1+1)).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,(state.0,state.1+1)).unwrap(),Decision::Withheld(WithheldReason::SourceStatMismatch));
         conn.execute("UPDATE analysis_runs SET executable_sha256=?1",[&"8".repeat(64)]).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::ProducingRunMismatch));
         conn.execute("UPDATE analysis_runs SET executable_sha256=?1",[&p.source.identity.executable_sha256]).unwrap();
         conn.execute("DELETE FROM feature_attempt_links WHERE model_id='genre'",[]).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::MissingProducingAttemptLink));
         conn.execute("INSERT INTO feature_attempt_links VALUES('song.mp3','genre',1)",[]).unwrap();
         let model=&p.target.profiles["genre"];let k=&p.target.identity.keys["genre"];
         store_model(&conn,model,k);
         conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE model_id='genre'",[k]).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::UnverifiedProducingEvidence));
         conn.execute("UPDATE feature_tracks SET model_key=?1 WHERE model_id='genre'",[&p.source.identity.keys["genre"]]).unwrap();
         let mut unknown=model.clone();unknown.hashes.insert(WORKER.into(),"9".repeat(64));
         let unknown_key=unknown.key().unwrap();store_model(&conn,&unknown,&unknown_key);
@@ -708,20 +781,20 @@ mod tests{
         populate(&conn,&p,"song.mp3",state,audio,true);
         let file=dir.path().join("policy.json");let pin=write_policy(&file,&p);
         let a=Admission::load(&file,&pin).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::DecoderWarningOutsideScope));
         p.scopes.insert("genre".into(),Scope::ObservedContentOnly);
         let pin=write_policy(&file,&p);let a=Admission::load(&file,&pin).unwrap();
         assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
         conn.execute("UPDATE feature_decode_messages SET warning_messages_omitted=1 WHERE model_id='genre'",[]).unwrap();
-        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld);
+        assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::InvalidDecoderDiagnostics));
         conn.execute("UPDATE feature_decode_messages SET warning_messages_omitted=0",[]).unwrap();
         // Preserve the stored stat but change the actual source bytes.
         let modified=fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path,vec![b'x';audio.len()]).unwrap();
         File::options().write(true).open(&path).unwrap().set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
         let now=crate::batch::file_stat(&path).unwrap();
-        if now==state {assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld)}
-        else {assert_eq!(a.evaluate(&conn,"song.mp3",&path,now).unwrap(),Decision::Withheld)}
+        if now==state {assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Withheld(WithheldReason::SourceHashMismatch))}
+        else {assert_eq!(a.evaluate(&conn,"song.mp3",&path,now).unwrap(),Decision::Withheld(WithheldReason::SourceStatMismatch))}
     }
 
     #[test]
@@ -773,6 +846,7 @@ mod tests{
             assert_eq!(summary["semantic_admission"]["admitted_tracks"],2);
             assert_eq!(summary["semantic_admission"]["member_policy_sha256s"].as_array().unwrap().len(),2);
             assert_eq!(summary["semantic_admission"]["withheld_tracks"],0);
+            assert_eq!(summary["semantic_admission"]["withheld_reasons"],serde_json::json!({}));
             assert_eq!(summary["up_to_date"],2);assert_eq!(summary["pending"],0);
             assert_eq!(summary["analyzed"],0);assert_eq!(summary["model_sessions_initialized"],false);
             if dry_run{assert_eq!(before,fs::read(&db).unwrap())}
@@ -780,6 +854,22 @@ mod tests{
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM analysis_attempts",[],|r|r.get::<_,i64>(0)).unwrap(),2);
             assert_eq!(conn.query_row("SELECT model_key FROM feature_tracks WHERE track_file='song.mp3' AND model_id='genre'",[],|r|r.get::<_,String>(0)).unwrap(),p.source.identity.keys["genre"]);
         }
+        // A missing attempt link is reported by the real scanner, without
+        // changing the stored features or starting any inference.
+        let conn=crate::storage::open_scan_db(&db).unwrap();
+        conn.execute("DELETE FROM feature_attempt_links WHERE track_file='song.mp3' AND model_id='genre'",[]).unwrap();
+        drop(conn);
+        let withheld_before=fs::read(&db).unwrap();
+        let summary=serde_json::to_value(features::scan(make_options(1,true,true),&mut progress).unwrap()).unwrap();
+        assert_eq!(summary["semantic_admission"]["withheld_tracks"],1);
+        assert_eq!(summary["semantic_admission"]["withheld_reasons"],serde_json::json!({"missing_producing_attempt_link":1}));
+        assert_eq!(summary["semantic_admission"]["admitted_tracks"],1);
+        assert_eq!(summary["pending"],0);
+        assert_eq!(summary["model_sessions_initialized"],false);
+        assert_eq!(withheld_before,fs::read(&db).unwrap());
+        let conn=crate::storage::open_scan_db(&db).unwrap();
+        conn.execute("INSERT INTO feature_attempt_links VALUES('song.mp3','genre',1)",[]).unwrap();
+        drop(conn);
         // Exercise the combined maintenance phase against the same target
         // and bundle, with a fresh identical starting DB in every mode.
         let moved=music.join("renamed.mp3");
@@ -826,6 +916,7 @@ mod tests{
             assert_eq!(summary["missing_cleanup"]["removed_tracks"],usize::from(!dry_run));
             assert_eq!(summary["semantic_admission"]["admitted_tracks"],2);
             assert_eq!(summary["semantic_admission"]["withheld_tracks"],2);
+            assert_eq!(summary["semantic_admission"]["withheld_reasons"],serde_json::json!({"unverified_relocation":2}));
             assert_eq!(summary["up_to_date"],2);
             assert_eq!(summary["retained_unverified"],2);
             assert_eq!(summary["pending"],0);

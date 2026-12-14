@@ -307,3 +307,42 @@ retain their original behavior. A later source or settings change requires
 new evidence and review; no automatic extrapolation or retroactive database
 backfill. Cohort construction, independent parity and explicit review are
 still required before a historical policy can be used.
+
+## Structured withholding diagnostics
+
+The scan summary's `semantic_admission.withheld_reasons` object maps stable
+snake_case reason identifiers to track counts. It is empty when nothing is
+withheld. Its counts sum to `withheld_tracks`; they are not per-model counts.
+Detailed progress reports `WITHHELD UNVERIFIED [reason] path` instead of
+`WITHHELD INCOMPATIBLE path`. Consumers of the human-readable legacy prefix
+must update their parsers; prefer the JSON counters.
+
+Reasons describe a blocking check, not demonstrated numerical incompatibility.
+The scanner stops at the first blocker within each policy, and does not
+enumerate every potential problem. Missing or inconsistent producing records
+can prevent later checks. If different applicable bundle members report
+different blockers and none admits the track, the track is counted once as
+`multiple_policy_blockers`. Relocation withholding is counted once as
+`unverified_relocation`.
+
+Reason identifiers:
+
+- `incomplete_heads`, `missing_producing_attempt_link`,
+  `unverified_producing_evidence`, `missing_or_inconsistent_records`
+- `source_stat_mismatch`, `source_hash_mismatch`
+- `producing_run_mismatch`, `invalid_feature_values`,
+  `different_producing_attempts`, `later_failed_observation`,
+  `head_evidence_mismatch`
+- `invalid_decoder_diagnostics`, `unobserved_content`,
+  `decoder_warning_outside_scope`, `other_stderr_outside_scope`,
+  `patch_limit_outside_scope`
+- `no_matching_policy`, `multiple_policy_blockers`, `unverified_relocation`
+
+Source I/O failures, unstable source guards, SQL errors and global policy
+validation failures remain errors rather than successful per-track
+withholding decisions. Existing policy membership, original model keys,
+inference scheduling and fail-closed behavior are unchanged. No schema or
+policy-format change, new persistent hash cache, or authorization of
+additional feature reuse is introduced. As with other executable changes,
+an existing policy pinned to a different scanner binary cannot authorize
+this new binary without separately verified target evidence.
