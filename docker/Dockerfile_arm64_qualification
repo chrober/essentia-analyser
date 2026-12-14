@@ -1,0 +1,17 @@
+# Native ARM64 qualification, aligned with the Bliss Bookworm builders.
+# A moving base tag and apt repositories are deliberate for the first
+# capability test; the image digest and package versions are logged.
+FROM debian:bookworm-slim
+
+ARG RUST_VERSION=1.100.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git build-essential pkg-config python3 binutils file \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/opt/rustup
+ENV CARGO_HOME=/opt/cargo
+ENV PATH="/opt/cargo/bin:${PATH}"
+RUN curl --fail --location --retry 3 https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+ENV CARGO_TARGET_DIR=/build/target
+WORKDIR /src
