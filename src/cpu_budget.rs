@@ -102,7 +102,7 @@ fn select(allowed: &CpuIds, topology: &Topology, reserve: usize) -> Result<(CpuI
         n=before;
     }
     if reserved.len()<reserve {
-        let extra:Vec<_>=allowed.difference(&reserved).rev().take(reserve-reserved.len()).copied().collect();
+        let extra:Vec<_>=allowed.iter().rev().filter(|id|!reserved.contains(*id)).take(reserve-reserved.len()).copied().collect();
         reserved.extend(extra);
     }
     let result=allowed.difference(&reserved).copied().collect();
