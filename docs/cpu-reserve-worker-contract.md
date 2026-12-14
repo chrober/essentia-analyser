@@ -1,6 +1,6 @@
 # CPU reserve through --workers auto-N
 
-Decision (2026-12-14): use the existing --workers option as the primary resource-budget interface. Do not introduce a separate --reserve-cpus option or a negative integer worker count. This is a design contract, not implemented behavior.
+Decision (2026-12-14): use the existing --workers option as the primary resource-budget interface. Do not introduce a separate --reserve-cpus option or a negative integer worker count. This is the design contract; implementation status and qualification limits are recorded below.
 
 | Input | Meaning |
 | --- | --- |
@@ -28,3 +28,20 @@ Expose requested worker specification, inherited capacity/CPU IDs when known, re
 First implement and test the parser, budget calculation and platform enforcement on a separate branch, then measure fixed worker and intra-op-thread configurations within the allowed budget. Do not call the initial deterministic selection an adaptive optimizer: future measured selection can choose fewer workers, other thread allocations or batch sizes. Maintain the generic binary/ISA policy. Test inherited restricted and noncontiguous masks, reserve 0, all-but-one, invalid/overflow values, SMT/hybrid topology, child/thread inheritance and unsupported group handling, dry-run, and legacy behavior. Confirm real target enforcement on Linux and Windows; macOS requires explicit budget-only tests. Record CPU resource/temperature/RAM/throughput and numeric/ranking parity; actual service responsiveness belongs in external integration tests (e.g. latency distributions). CPU exclusion alone does not guarantee responsiveness due to shared I/O, memory, caches and thermal limits.
 
 This stage follows the current encoder graph benchmark. Do not modify its in-flight binaries, inputs, scripts or reference measurements. No main merge or implementation in this decision commit.
+
+
+## Initial implementation (feature branch)
+
+`scan-features --workers auto-N` resolves the inherited capacity estimate and, where available, the permitted CPU IDs before creating progress notification threads, ORT sessions or native workers. Initial worker choice is deterministic: min(remaining budget, existing auto cap of 8) for one intra-op thread, or one worker for an explicit multi-threaded session. This is not a measured optimum. Existing positive counts, omitted option, bare auto and existing priority policy are unchanged. Invalid reserves/threads fail before opening the scan DB. The scan summary adds an optional cpu_budget object only for auto-N. Dry-run reports the plan without changing affinity.
+
+The Linux implementation dynamically sizes sched_getaffinity masks, reads physical sibling groups from sysfs, selects whole groups as far as the exact logical-CPU count allows, and verifies the applied mask and live thread masks at session and track boundaries. The Windows implementation uses GetProcessAffinityMask/SetProcessAffinityMask and RelationProcessorCore group masks on single-group hosts. It refuses a positive reserve on systems with multiple active processor groups until a group-aware implementation is qualified (auto-0 retains inherited constraints). macOS uses only a reduced parallelism budget. No code widens affinity or modifies the caller/service. The existing OS-reported available_parallelism estimate is reported separately from the allowed ID set; it may reflect quotas, but exact cgroup/Windows job quota measurement is not implemented. SMT topology is used when available; unknown topology is explicitly reported. Hybrid P/E capacity classes are not ranked or modeled in this first implementation; whole-core selection and stable ID tie-breaks are not a claim of optimal heterogeneous placement.
+
+Native worker affinity is checked immediately after launch, and before persistent EFW1 requests; FFmpeg/ffprobe external children are checked before waiting. Linux samples process threads, Windows checks process masks (threads cannot run outside that mask). These are boundary checks, not continuous monitoring and not protection against dependencies later changing affinity. External cgroups/Job restrictions can enforce stronger constraints. ORT/native worker behavior with real models and future execution providers still needs qualification. No independent new QoS/priority policy in this change.
+
+Read-only CLI probe (no music, models, or DB):
+```text
+essentia-analyser probe-cpu-budget --workers auto-1 --dry-run
+essentia-analyser probe-cpu-budget --workers auto-1
+```
+
+The second command applies the reserve within the short-lived probe process, checks a Rust thread and starts a real child executable to report its inherited budget; the calling shell is unaffected. Test fixtures cover parsing/overflow, explicit budget and original auto cap, sibling and noncontiguous selection, dry-run, child inheritance, invalid configurations before DB creation. CI builds/tests without publishing native artifacts. Actual platform and real model results must be recorded before merging/promoting. Running Graph experiment and frozen B0 unchanged.
