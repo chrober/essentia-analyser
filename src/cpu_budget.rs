@@ -265,9 +265,13 @@ mod native {
     use super::*;
     use std::{ffi::c_void,io,os::windows::io::AsRawHandle};
     type Handle=*mut c_void;
+    #[repr(C)]
+    struct GroupAffinity { mask:usize, group:u16, reserved:[u16;3] }
     #[link(name="kernel32")]
     extern "system" {
         fn GetCurrentProcess()->Handle;
+        fn GetCurrentThread()->Handle;
+        fn GetThreadGroupAffinity(thread:Handle,affinity:*mut GroupAffinity)->i32;
         fn GetActiveProcessorGroupCount()->u16;
         fn GetProcessAffinityMask(process:Handle,process_mask:*mut usize,system_mask:*mut usize)->i32;
         fn SetProcessAffinityMask(process:Handle,mask:usize)->i32;
@@ -284,6 +288,22 @@ mod native {
         }
         if own==0 || own & !system !=0 {bail!("Invalid Windows process affinity mask");}
         Ok(ids(own))
+    }
+
+    fn current_thread_ids()->Result<CpuIds>{
+        let mut group=GroupAffinity{mask:0,group:0,reserved:[0;3]};
+        if unsafe{GetThreadGroupAffinity(GetCurrentThread(),&mut group)}==0 {
+            return Err(io::Error::last_os_error()).context("GetThreadGroupAffinity");
+        }
+        if group.group!=0 || group.mask==0 {bail!("Unexpected Windows thread group affinity");}
+        Ok(ids(group.mask))
+    }
+    fn inherited_ids()->Result<CpuIds>{
+        let process=get(unsafe{GetCurrentProcess()})?;
+        let thread=current_thread_ids()?;
+        let allowed:CpuIds=process.intersection(&thread).copied().collect();
+        if allowed.is_empty(){bail!("Empty inherited Windows thread/process affinity intersection");}
+        Ok(allowed)
     }
 
     // RelationProcessorCore variable-length records; parse only a single
@@ -324,12 +344,12 @@ mod native {
             if reserve>0 {bail!("Hard CPU reserve on multi-group Windows is not yet supported; use an externally constrained single-group host or fixed workers");}
             return Ok(Platform{allowed:None,topology:Topology{groups:vec![],complete:false},mode:"inherited_only"});
         }
-        let allowed=get(unsafe{GetCurrentProcess()})?;
+        let allowed=inherited_ids()?;
         Ok(Platform{topology:topology(&allowed),allowed:Some(allowed),mode:"windows_process_affinity"})
     }
     pub(super) fn apply(ids:&CpuIds)->Result<()>{
         let process=unsafe{GetCurrentProcess()};
-        if !ids.is_subset(&get(process)?){bail!("Requested CPU affinity would expand inherited set");}
+        if !ids.is_subset(&inherited_ids()?){bail!("Requested CPU affinity would expand inherited set");}
         let mask=ids.iter().fold(0usize,|m,&n|m|(1usize<<n));
         if unsafe{SetProcessAffinityMask(process,mask)}==0{
             return Err(io::Error::last_os_error()).context("SetProcessAffinityMask");
@@ -338,7 +358,7 @@ mod native {
         Ok(())
     }
     pub(super) fn verify_self(ids:&CpuIds)->Result<()>{
-        if !get(unsafe{GetCurrentProcess()})?.is_subset(ids){bail!("Scanner escaped CPU reserve");}
+        if !get(unsafe{GetCurrentProcess()})?.is_subset(ids) || !current_thread_ids()?.is_subset(ids){bail!("Scanner escaped CPU reserve");}
         Ok(())
     }
     pub(super) fn verify_child(child:&Child,ids:&CpuIds)->Result<()>{
