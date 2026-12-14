@@ -25,6 +25,7 @@ mod linux_deployment;
 mod container_recovery;
 mod feature_lookup;
 mod parallel;
+mod cpu_budget;
 mod resources;
 
 use anyhow::{bail, Context, Result};
@@ -54,6 +55,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Inspect or exercise the explicit CPU reserve without models, music or a database.
+    ProbeCpuBudget {
+        #[arg(long)]
+        workers: String,
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Verify a local Linux native ELF bundle and report its observed identity.
     /// No model inference, music access or database writes.
     #[cfg(target_os = "linux")]
@@ -216,7 +226,7 @@ enum Action {
         max_errors: usize,
         #[arg(long, default_value_t = 1)]
         threads: usize,
-        /// Parallel tracks: auto preserves interactive CPU headroom.
+        /// Parallel tracks: positive integer, auto (legacy headroom), or auto-N (explicit logical CPU reserve).
         #[arg(long, default_value = "1")]
         workers: String,
         /// Optional original C++ Essentia frontend per Rust worker (default rust).
@@ -408,6 +418,31 @@ fn analyze(
 
 fn main() -> Result<()> {
     match Cli::parse().action {
+        Action::ProbeCpuBudget { workers, threads, dry_run } => {
+            let report=cpu_budget::configure(&workers,threads,dry_run)?
+                .context("CPU budget probe requires --workers auto-N")?;
+            let inherited_child=if !dry_run {
+                // Spawn a real Rust thread and a real executable under the
+                // same scheduling restriction. No model or source access.
+                std::thread::spawn(cpu_budget::verify_self).join()
+                    .map_err(|_|anyhow::anyhow!("CPU budget probe thread failed"))??;
+                let mut command=std::process::Command::new(std::env::current_exe()?);
+                command.args(["probe-cpu-budget","--workers","auto-0","--dry-run"]);
+                let output=cpu_budget::checked_output(&mut command)?;
+                if !output.status.success(){bail!("CPU budget child probe failed: {}",String::from_utf8_lossy(&output.stderr));}
+                let observed:serde_json::Value=serde_json::from_slice(&output.stdout)?;
+                if let Some(ids)=&report.applied_cpu_ids {
+                    if observed["budget"]["inherited_cpu_ids"]!=serde_json::json!(ids) {
+                        bail!("CPU budget child did not inherit scanner affinity");
+                    }
+                }
+                Some(observed["budget"].clone())
+            }else{None};
+            println!("{}",serde_json::to_string_pretty(&serde_json::json!({
+                "budget":report,"child_budget":inherited_child,
+                "database_accessed":false,"inference_performed":false
+            }))?);
+        }
         #[cfg(target_os = "linux")]
         Action::VerifyLinuxDeployment { executable } => {
             println!("{}", serde_json::to_string_pretty(&linux_deployment::verify(&executable)?)?);
@@ -565,6 +600,9 @@ fn main() -> Result<()> {
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming,
             priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
         } => {
+            // Explicit reservation must precede notifier threads and every
+            // worker/session/child. Legacy fixed and auto modes are unchanged.
+            let cpu_budget_report=cpu_budget::configure(&workers,threads,dry_run)?;
             let inline = lms_notify_port.is_none() && (audio_backend != "essentia" || decoder_warning_policy.is_some());
             let mut progress = scan_progress::ScanProgress::new(progress, inline);
             if let Some(path)=cancel_file.as_deref(){
@@ -576,7 +614,10 @@ fn main() -> Result<()> {
             if bliss_db.is_none() && library_root.is_some() {
                 bail!("--library-root is only supported with --bliss-db");
             }
-            let (worker_count, is_auto) = parallel::worker_count(&workers)?;
+            let (worker_count, is_auto) = match &cpu_budget_report {
+                Some(report)=>(report.planned_workers,true),
+                None=>parallel::worker_count(&workers)?,
+            };
             if worker_count > 1 && threads > 1 {
                 bail!("Parallel --workers requires --threads 1 to prevent ONNX oversubscription");
             }
@@ -607,6 +648,8 @@ fn main() -> Result<()> {
             progress.finish();
             priority_report.collect_native_workers();
             summary.set_priority_diagnostics(priority_report);
+            cpu_budget::verify_self()?;
+            if let Some(report)=cpu_budget_report { summary.set_cpu_budget(report); }
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -736,7 +779,7 @@ mod manifest_cli_tests {
 
     #[test]
     fn fixed_worker_cli_keeps_opt_in_auto_and_priority() {
-        for workers in ["1", "2", "4", "auto"] {
+        for workers in ["1", "2", "4", "auto", "auto-0", "auto-1", "auto-2"] {
             for priority in ["low", "below-normal", "normal", "above-normal", "high"] {
                 let args = ["essentia-analyser", "scan-features",
                     "--bliss-db", "cohort.db", "--db", "features.db",
