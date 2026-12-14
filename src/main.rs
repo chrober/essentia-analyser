@@ -157,6 +157,12 @@ enum Action {
         /// Include per-model host elapsed timings in standalone JSON output.
         #[arg(long, requires = "json", conflicts_with = "db")]
         profile_inference: bool,
+        /// Experimental encoder-only graph optimization; omitted preserves native defaults.
+        #[arg(long, value_enum, requires = "json", conflicts_with_all = ["db", "track_key"])]
+        encoder_graph: Option<features::EncoderGraphLevel>,
+        /// Write an encoder-only ORT operator trace to a fresh directory (1..=16 patches).
+        #[arg(long, requires_all = ["json", "max_patches"], conflicts_with_all = ["db", "track_key"])]
+        encoder_trace_dir: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
@@ -516,7 +522,7 @@ fn main() -> Result<()> {
         }
         Action::AnalyzeFeatures {
             source, models_dir, registry, models, audio_backend,
-            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming, max_patches, threads, json, profile_inference, db, track_key,
+            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming, max_patches, threads, json, profile_inference, encoder_graph, encoder_trace_dir, db, track_key,
         } => {
             if (container_recovery || native_pcm_streaming) && db.is_some() {
                 bail!("Recovery or PCM streaming persistence requires scan-features so the producing attempt and recipe are recorded; use standalone analysis without --db for a probe");
@@ -529,7 +535,14 @@ fn main() -> Result<()> {
             )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?.with_pcm_streaming(native_pcm_streaming)?;
             let mut profiles = features::load_profiles(&models_dir, registry.as_deref(), &models)?;
             features::retarget_profiles(&mut profiles, &backend)?;
-            let mut engine = features::FeatureEngine::with_backend(profiles, threads, &backend)?;
+            if encoder_trace_dir.is_some()
+                && !matches!(max_patches, Some(n) if (1..=features::MAX_OPERATOR_TRACE_PATCHES).contains(&n))
+            {
+                bail!("Encoder operator trace requires 1..={} patches", features::MAX_OPERATOR_TRACE_PATCHES);
+            }
+            let mut engine = features::FeatureEngine::with_encoder_diagnostics(
+                profiles, threads, &backend, encoder_graph, encoder_trace_dir.as_deref(),
+            )?;
             if profile_inference { engine.request_inference_profile(); }
             let (report, evidence) = if db.is_some() || container_recovery || native_pcm_streaming {
                 let (report, proof) = source_guard::analyse_checked(&source, None,
@@ -711,6 +724,27 @@ fn main() -> Result<()> {
 mod manifest_cli_tests {
     use super::{Action, Cli};
     use clap::Parser;
+
+    #[test]
+    fn encoder_graph_and_trace_are_standalone_json_only() {
+        for level in ["inherited", "basic", "extended", "layout", "all"] {
+            assert!(Cli::try_parse_from(["essentia-analyser", "analyze-features", "x.mp3",
+                "--json", "--encoder-graph", level]).is_ok());
+        }
+        for args in [
+            vec!["analyze-features", "x.mp3", "--encoder-graph", "all"],
+            vec!["analyze-features", "x.mp3", "--json", "--encoder-graph", "invalid"],
+            vec!["analyze-features", "x.mp3", "--json", "--encoder-graph", "all", "--db", "x", "--track-key", "x"],
+            vec!["analyze-features", "x.mp3", "--json", "--encoder-trace-dir", "trace"],
+            vec!["analyze-features", "x.mp3", "--json", "--max-patches", "8", "--encoder-trace-dir", "trace", "--db", "x"],
+            vec!["scan-features", "--source-root", "music", "--db", "x", "--encoder-graph", "all"],
+        ] {
+            let full = std::iter::once("essentia-analyser").chain(args);
+            assert!(Cli::try_parse_from(full).is_err());
+        }
+        assert!(Cli::try_parse_from(["essentia-analyser", "analyze-features", "x.mp3",
+            "--json", "--max-patches", "8", "--encoder-trace-dir", "trace"]).is_ok());
+    }
 
     #[test]
     fn obsolete_mood_database_cli_is_removed() {
