@@ -2472,7 +2472,7 @@ mod tests {
             missing_files:0,failures:0,decoder_rejected:0,decoder_warned_accepted:0,
             limit_reached:false,cancelled:false,elapsed_seconds:0.0,
             model_sessions_initialized:true,experimental_results:true,
-            priority:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,improvement_reanalysis:None,
+            priority:None,cpu_budget:None,diagnostics:None,missing_cleanup:None,track_reconciliation:None,semantic_admission:None,improvement_reanalysis:None,
         };
         let (tx,rx)=std::sync::mpsc::channel::<FeatureCompletion>();
         for track in ["one.flac","two.flac"]{
