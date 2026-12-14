@@ -80,6 +80,12 @@ pub(crate) struct SourceFsMetrics {
     pub handle_metadata: OperationMetrics,
     pub path_metadata: OperationMetrics,
     pub canonicalize: OperationMetrics,
+    #[cfg(windows)]
+    pub identity_open: OperationMetrics,
+    #[cfg(windows)]
+    pub file_identity: OperationMetrics,
+    #[cfg(windows)]
+    pub handle_final_path: OperationMetrics,
 }
 
 impl SourceFsMetrics {
@@ -88,6 +94,12 @@ impl SourceFsMetrics {
         self.handle_metadata.add(other.handle_metadata);
         self.path_metadata.add(other.path_metadata);
         self.canonicalize.add(other.canonicalize);
+        #[cfg(windows)]
+        {
+            self.identity_open.add(other.identity_open);
+            self.file_identity.add(other.file_identity);
+            self.handle_final_path.add(other.handle_final_path);
+        }
     }
 }
 
@@ -161,6 +173,117 @@ pub(crate) fn probe_coalesced_hash(
     let matches = pending.digest(Some(metrics)) == expected_hash;
     pending.check_after_read(Some(metrics))?;
     Ok(matches)
+}
+
+/// Experimental Windows-only checkpoint. Reopen the current path for
+/// attributes, reject leaf reparse points, and compare the actual file IDs.
+/// Derive the final canonical name from that same handle rather than opening
+/// the path separately for metadata and canonicalization. The original
+/// handle remains alive. No persistent IDs or cross-track cache.
+/// Unsupported file-ID queries fail the diagnostic, never silently match.
+#[cfg(windows)]
+pub(crate) fn probe_handle_identity_hash(
+    path: &Path, state: (i64, i64), expected_hash: &str, metrics: &mut SourceReadMetrics,
+) -> Result<bool> {
+    let mut pending = SourceEvidence::read_pending(path, Some(state), Some(metrics))?;
+    let matches = pending.digest(Some(metrics)) == expected_hash;
+    pending.check_windows_identity(&mut metrics.fs)?;
+    Ok(matches)
+}
+
+#[cfg(windows)]
+impl PendingSource {
+    fn check_windows_identity(&self, metrics: &mut SourceFsMetrics) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_READ_ATTRIBUTES, FILE_SHARE_READ|WRITE|DELETE, and
+        // FILE_FLAG_OPEN_REPARSE_POINT. No new write/rename exclusion.
+        let current = measured_operation(Some(&mut metrics.identity_open), || {
+            fs::OpenOptions::new().access_mode(0x80).share_mode(7)
+                .custom_flags(0x0020_0000).open(&self.path)
+        }).context("Cannot reopen current source for identity verification")?;
+        let original_meta = measured_operation(Some(&mut metrics.handle_metadata), || self.file.metadata())?;
+        let current_meta = measured_operation(Some(&mut metrics.handle_metadata), || current.metadata())?;
+        if crate::library_discovery::is_link(&original_meta)
+            || crate::library_discovery::is_link(&current_meta)
+            || FileStamp::read(&original_meta)? != self.stamp
+            || FileStamp::read(&current_meta)? != self.stamp
+        {
+            bail!("Audio source changed or became a reparse point");
+        }
+        let original_id = measured_operation(Some(&mut metrics.file_identity),
+            || windows_identity::file_id(&self.file))?;
+        let current_id = measured_operation(Some(&mut metrics.file_identity),
+            || windows_identity::file_id(&current))?;
+        if original_id != current_id {
+            bail!("Audio source file identity changed after hashing");
+        }
+        let final_path = measured_operation(Some(&mut metrics.handle_final_path),
+            || windows_identity::final_path(&current))?;
+        if final_path != self.canonical {
+            bail!("Audio source resolved path changed after hashing");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_identity {
+    use super::*;
+    use std::{ffi::{c_void, OsString}, mem::{size_of, MaybeUninit},
+        os::windows::{ffi::OsStringExt, io::AsRawHandle}};
+
+    // FILE_ID_INFO: ULONGLONG VolumeSerialNumber + FILE_ID_128.
+    // FileIdInfo = 18. Compare IDs only while both handles are open.
+    #[repr(C)]
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct FileId {
+        volume_serial: u64,
+        identifier: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void, class: i32, info: *mut c_void, size: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(
+            file: *mut c_void, path: *mut u16, size: u32, flags: u32,
+        ) -> u32;
+    }
+
+    pub(super) fn file_id(file: &File) -> Result<FileId> {
+        let mut id = MaybeUninit::<FileId>::uninit();
+        // SAFETY: live borrowed file handle, writable correctly sized/aligned
+        // FILE_ID_INFO storage; only read after the API reports success.
+        let ok = unsafe { GetFileInformationByHandleEx(
+            file.as_raw_handle(), 18, id.as_mut_ptr().cast(), size_of::<FileId>() as u32) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("Windows FileIdInfo unavailable");
+        }
+        let id = unsafe { id.assume_init() };
+        if id.identifier == [0; 16] { bail!("Windows returned an unusable all-zero file ID"); }
+        Ok(id)
+    }
+
+    pub(super) fn final_path(file: &File) -> Result<PathBuf> {
+        // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS = 0, as for the normal
+        // Windows canonicalize operation. Keep native UTF-16 spelling.
+        let mut buffer = vec![0u16; 512];
+        loop {
+            // SAFETY: live borrowed handle and a writable UTF-16 buffer.
+            let count = unsafe { GetFinalPathNameByHandleW(
+                file.as_raw_handle(), buffer.as_mut_ptr(), buffer.len() as u32, 0) } as usize;
+            if count == 0 {
+                return Err(std::io::Error::last_os_error()).context("Windows final handle path unavailable");
+            }
+            if count < buffer.len() {
+                return Ok(PathBuf::from(OsString::from_wide(&buffer[..count])));
+            }
+            // API reports required size including terminator when too small.
+            if count >= 32768 { bail!("Windows final handle path exceeds diagnostic limit"); }
+            buffer.resize(count + 1, 0);
+        }
+    }
 }
 
 impl SourceEvidence {
@@ -336,6 +459,42 @@ mod tests {
         let _ = pending.digest(None);
         fs::write(&path, b"changed after read").unwrap();
         assert!(pending.check_after_read(None).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_handle_identity_rejects_same_stat_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        fs::write(&path, b"ABCD").unwrap();
+        let state = file_state(&path);
+        let hash = format!("{:x}", Sha256::digest(b"ABCD"));
+        let mut metrics = SourceReadMetrics::default();
+        assert!(probe_handle_identity_hash(&path, state, &hash, &mut metrics).unwrap());
+        assert_eq!(metrics.bytes_read, 4);
+        assert_eq!(metrics.fs.open.calls, 1);
+        assert_eq!(metrics.fs.identity_open.calls, 1);
+        assert_eq!(metrics.fs.handle_metadata.calls, 3);
+        assert_eq!(metrics.fs.path_metadata.calls, 0);
+        assert_eq!(metrics.fs.canonicalize.calls, 1);
+        assert_eq!(metrics.fs.file_identity.calls, 2);
+        assert_eq!(metrics.fs.handle_final_path.calls, 1);
+        assert!(!probe_handle_identity_hash(&path, state, &"0".repeat(64),
+            &mut SourceReadMetrics::default()).unwrap());
+
+        let mut pending = SourceEvidence::read_pending(&path, Some(state), None).unwrap();
+        let _ = pending.digest(None);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::rename(&path, dir.path().join("original.mp3")).unwrap();
+        fs::write(&path, b"WXYZ").unwrap();
+        File::options().write(true).open(&path).unwrap().set_times(
+            fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert_eq!(file_state(&path), state, "negative control requires identical stats");
+        let replacement = File::open(&path).unwrap();
+        assert_ne!(windows_identity::file_id(&pending.file).unwrap(),
+            windows_identity::file_id(&replacement).unwrap());
+        let err = pending.check_windows_identity(&mut SourceFsMetrics::default()).unwrap_err();
+        assert!(err.to_string().contains("file identity changed"), "{err:#}");
     }
 
     #[cfg(unix)]
