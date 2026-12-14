@@ -33,18 +33,40 @@ toolchain downgrade to 1.97.1 merely for uniformity with Bliss projects.
 
 ## Qualification stage 1: actual ARM64 scanner and protocol fixture
 
-A native GitHub-hosted ARM64 runner (`ubuntu-24.04-arm`) executes a
-Debian Bookworm container. This combines the existing Bliss Docker/ABI
-approach with actual ARM execution, instead of assuming successful
-cross-compilation proves execution. The initial workflow is opt-in or
-triggered by changes to its own build definition; it does not introduce
-duplicate push and PR release jobs. It records the resolved image digest,
-package versions, compiler and Rust identity, ELF dependencies and
-required symbol versions, scanner SHA-256, locked tests and CLI smoke.
-The native IPC fixture is compiled from this repository and is **not**
-original Essentia. The default ort dependency must actually resolve,
-link and execute on this environment; this step does not validate ONNX
-model inference.
+A native GitHub-hosted ARM64 runner (`ubuntu-24.04-arm`) executes an
+isolated Linux container, preserving the Bliss Docker/GNU-target
+conventions while testing actual ARM execution rather than assuming
+cross-build success proves execution.
+
+The first Bookworm run 49285537023 stopped at openssl-sys because the
+minimal image lacked libssl-dev. Adding that development package
+allowed the second run 49286262949 to reach the final Rust test link.
+It then failed on the downloaded locked ort-sys ARM64 static archive:
+undefined references to `__cxa_call_terminate`,
+`std::string::_M_replace_cold`, `__isoc23_strtol`,
+`__isoc23_strtoll` and `__isoc23_strtoull` (among others).
+Bookworm's GCC 12 / glibc 2.36 is insufficient for this actual
+precompiled archive. Do not patch missing libc functions or disguise
+the failure by downgrading the inference dependency.
+
+The next isolated candidate uses Ubuntu 24.04 (Noble, glibc 2.39)
+and explicit GCC/G++ 14, retaining Rust 1.100.1, the exact Cargo.lock,
+the generic aarch64-unknown-linux-gnu target, native runner, and
+existing dependency version. The user's piCorePlayer reports glibc
+2.40; that makes the candidate plausible, not target qualification.
+The workflow checks the required C++ symbols in the selected
+libstdc++, runs locked tests, compiles the C++ protocol fixture and
+release scanner, checks required scanner GLIBC versions <=2.39,
+and logs ELF dependencies, binary SHA-256 and CLI smoke results.
+C++/OpenSSL runtime compatibility on the Pi remains to be determined;
+a private colocated runtime closure may be needed. No replacement of
+system libraries is planned.
+
+If an older glibc baseline is required for broad Linux distribution,
+building the matching ONNX Runtime from source in an older sysroot
+is a separate alternative. Do not treat the Noble experiment as
+the final supported minimum or silently reduce target support.
+Do not equate static ORT linkage with a fully static executable.
 
 See `.github/workflows/arm64-scanner-qualification.yml` and
 `docker/Dockerfile_arm64_qualification`. Base image tag and apt state
@@ -52,11 +74,13 @@ are still moving inputs in this initial capability experiment, not a
 reproducible build guarantee. Pin the verified base digest and package
 inputs after qualification. No binaries are uploaded from this public
 workflow. Run status, not workflow existence, determines success.
+The native IPC fixture is not original Essentia, and successful
+scanner compilation does not prove real model inference parity.
 
 ## Stage 2: original native audio and runtime closure (private build)
 
-Use the qualified generic aarch64 GNU baseline to build the actual
-worker, using upstream Essentia Waf and the same reviewed upstream
+Use a separately qualified generic aarch64 GNU baseline to build the actual
+worker (Bookworm may still be suitable for the separate C++ process), using upstream Essentia Waf and the same reviewed upstream
 revision/algorithm configuration as Windows where feasible. Record
 compiler, build flags, source revision, FFmpeg/Essentia/libsamplerate/FFTW
 versions and exact deployed library hashes. Prefer aligning codec
