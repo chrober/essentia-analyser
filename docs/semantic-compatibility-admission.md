@@ -495,3 +495,76 @@ claim a measured speedup from operation counts alone. Test normal and
 changed files, stale stats and path replacement. Production activation
 requires measurement and review of race semantics; no schema or policy
 change, new persistent cache or concurrency change is introduced.
+
+### Windows handle-identity diagnostic
+
+The existing Windows FileStamp contains size and modification time, not
+a filesystem object ID. Replacing a file after hashing at the same path
+with the same size and timestamp can therefore evade stat/path comparison.
+Unix FileStamp already includes device and inode. Neither implementation
+detects every in-place same-stat mutation after reading.
+
+The Windows-only diagnostic candidate
+`probe-source-guard --variant handle-identity` keeps the hashed file open,
+then reopens the current path with FILE_READ_ATTRIBUTES, normal shared
+read/write/delete access and FILE_FLAG_OPEN_REPARSE_POINT. It checks both
+handles' regular-file status, reparse attributes and expected stat. It
+compares their FILE_ID_INFO (volume serial plus 128-bit file ID) while
+both handles remain open, and obtains the normalized DOS path from the
+reopened handle via GetFinalPathNameByHandleW. That path must equal the
+existing pre-read canonical path. The current path metadata and final
+resolved name are obtained from the same reopened object rather than
+separate path queries. The digest is still computed over all original
+file bytes. The initial component walk is unchanged.
+
+This is strictly a diagnostic variant, not a runtime admission mode.
+The baseline and coalesced variants remain available; analysis,
+relocation and productive admission are unchanged. No filesystem ID is
+persisted or shared across tracks. Unsupported FileIdInfo, unusable
+zero IDs, reparse attributes, normalized-path errors or disagreements
+fail the diagnostic. There is no silent fallback to matching by size/time
+alone. A future productive optimization would need a deliberately
+reviewed conservative fallback or withholding policy.
+
+Expected logical operation counts for one matching stable Windows file:
+
+| Operation | Baseline | Coalesced | Handle identity |
+| --- | ---: | ---: | ---: |
+| Read open | 1 | 1 | 1 |
+| Metadata-only identity open | 0 | 0 | 1 |
+| Handle metadata | 2 | 2 | 3 |
+| Path metadata | 2 | 1 | 0 |
+| Path canonicalize | 3 | 2 | 1 |
+| File identity queries | 0 | 0 | 2 |
+| Handle final path | 0 | 0 | 1 |
+
+The last three new Windows-only counter fields are additive in the
+operation report. A handle final path counter measures one logical helper
+invocation (buffer resizing may require more than one Win32 call).
+The extra identity calls mean the candidate is not guaranteed to be
+faster than coalesced or baseline. SMB implementations and filesystem
+support differ; normalized handle-path lookup can still query ancestor
+names. Windows file IDs are compared only within this short-lived
+two-handle checkpoint, never assumed durable over reconnects/restarts.
+A path or ancestor can still change after the final check. This does
+not implement a handle-relative ancestor traversal, snapshot, locking
+scheme or symlink-race proof; keep the existing path walk and do not cache
+its results across files.
+
+The Windows regression fixture deliberately renames the original file
+while its handle is alive, replaces it with different bytes at the
+same path, restores the exact timestamp and verifies the identical stat
+before requiring an identity rejection. Additional stable and
+mismatching-digest controls exercise the diagnostic and its counters.
+Local Windows CI tests are not evidence of support on a particular NAS.
+
+Microsoft API references:
+- [FILE_ID_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)
+- [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
+- [GetFinalPathNameByHandleW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew)
+- [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+
+Do not activate solely from stable-file performance results. Review
+concurrent-change cases, Windows/NAS capability and measured end-to-end
+costs before selecting a production checkpoint. No additional parallelism,
+policy/schema changes or generalization approvals are introduced.
