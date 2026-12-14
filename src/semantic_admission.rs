@@ -187,7 +187,11 @@ pub(crate) struct AdmissionPerformance{
     pub setup_and_maintenance_seconds:f64,
     pub path_resolution_seconds:f64,
     pub source_stat_seconds:f64,
+    pub initial_stat_calls:usize,
+    pub initial_stat_reused:usize,
+    pub initial_path_component_checks:usize,
     pub admission_path_validation_seconds:f64,
+    pub admission_path_component_checks:usize,
     pub evaluated_tracks:usize,
     /// Evaluation wall time excluding the source verification callbacks.
     /// Includes SQLite, JSON/feature validation and policy matching.
@@ -198,6 +202,7 @@ pub(crate) struct AdmissionPerformance{
     pub source_sha256_seconds:f64,
     /// Remaining source-guard time (including open/stat/path checks).
     pub source_guard_overhead_seconds:f64,
+    pub source_guard_operations:crate::source_guard::SourceFsMetrics,
     /// Successful full reads, including rejected hashes and repeat reads
     /// for distinct independently reviewed policies.
     pub source_hash_checks:usize,
@@ -467,7 +472,7 @@ impl Admission{
             let mut reads=SourceReadMetrics::default();
             let proof=SourceEvidence::begin_measured(path,Some(state),&mut reads)?;
             let matches=proof.sha256()==hash;
-            if matches{proof.verify_still_current(Some(state))?}
+            if matches{proof.verify_measured(Some(state),&mut reads.fs)?}
             let elapsed=verification_started.elapsed().as_secs_f64();
             verification_seconds+=elapsed;
             performance.source_verification_seconds+=elapsed;
@@ -476,6 +481,7 @@ impl Admission{
             performance.source_guard_overhead_seconds+=(elapsed-reads.read_seconds-reads.sha256_seconds).max(0.0);
             performance.source_hash_checks+=1;
             performance.source_bytes_read+=reads.bytes_read;
+            performance.source_guard_operations.add(reads.fs);
             Ok(matches)
         })?;
         performance.evaluated_tracks+=1;
@@ -897,6 +903,15 @@ mod tests{
             assert_eq!(performance["evaluated_tracks"],2);
             assert_eq!(performance["source_hash_checks"],2);
             assert_eq!(performance["source_bytes_read"],(2*audio.len()) as u64);
+            assert_eq!(performance["initial_stat_calls"],0);
+            assert_eq!(performance["initial_stat_reused"],2);
+            assert_eq!(performance["initial_path_component_checks"],2);
+            assert_eq!(performance["admission_path_component_checks"],2);
+            for (op,calls) in [("open",2),("handle_metadata",4),("path_metadata",4),("canonicalize",6)]{
+                assert_eq!(performance["source_guard_operations"][op]["calls"],calls);
+                let seconds=performance["source_guard_operations"][op]["seconds"].as_f64().unwrap();
+                assert!(seconds.is_finite()&&seconds>=0.0);
+            }
             for field in ["initial_validation_seconds","source_selection_seconds","setup_and_maintenance_seconds",
                 "path_resolution_seconds","source_stat_seconds","admission_path_validation_seconds",
                 "stored_evidence_seconds","source_verification_seconds","source_read_seconds",
@@ -924,6 +939,9 @@ mod tests{
         assert_eq!(performance["evaluated_tracks"],2);
         assert_eq!(performance["source_hash_checks"],1);
         assert_eq!(performance["source_bytes_read"],audio.len() as u64);
+        assert_eq!(performance["initial_stat_calls"],0);
+        assert_eq!(performance["initial_stat_reused"],2);
+        assert_eq!(performance["source_guard_operations"]["open"]["calls"],1);
         assert_eq!(summary["semantic_admission"]["admitted_tracks"],1);
         assert_eq!(summary["pending"],0);
         assert_eq!(summary["model_sessions_initialized"],false);

@@ -50,6 +50,11 @@ fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
 pub(crate) fn file_stat(file: &Path) -> Result<(i64, i64)> {
     let meta = std::fs::metadata(file)
         .with_context(|| format!("Unable to stat {}", file.display()))?;
+    file_stat_from_metadata(file, &meta)
+}
+
+/// Convert a fresh metadata snapshot without another filesystem operation.
+pub(crate) fn file_stat_from_metadata(file: &Path, meta: &std::fs::Metadata) -> Result<(i64, i64)> {
     if !meta.is_file() {
         bail!("Not a regular music file: {}", file.display());
     }

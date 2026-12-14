@@ -1410,6 +1410,7 @@ fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
     let performance=&mut summary.semantic_admission.as_mut().expect("admission summary").performance;
     let path=measure_admission_step(Some(&mut performance.admission_path_validation_seconds),
         ||crate::library_discovery::checked_path(options.source_root.context("Missing source root")?,track))?;
+    performance.admission_path_component_checks+=track.split('/').count();
     use crate::semantic_admission::Decision;
     match policy.evaluate_measured(conn,track,&path,state,performance)?{
         Decision::NotApplicable=>Ok(false),
@@ -1459,12 +1460,38 @@ fn selected_for_scan(conn:Option<&Connection>,track:&str,profiles:&[Profile],opt
     Ok(None)
 }
 
-fn retry_source_path(options:&ScanOptions<'_>,track:&str,retry:Option<&crate::improvement_plan::RetrySelection>)->Result<PathBuf>{
+fn retry_source_path(options:&ScanOptions<'_>,track:&str,retry:Option<&crate::improvement_plan::RetrySelection>)
+    ->Result<(PathBuf,Option<std::fs::Metadata>)>{
+    // Reuse only the fresh leaf metadata from this exact path validation.
+    // The improvement retry path performs further source checks, so keep its
+    // separate stat. Manifest and Bliss mappings do not produce leaf metadata.
+    if retry.is_none() && options.bliss_db.is_none() && options.tracks_file.is_none(){
+        let (path,meta)=crate::library_discovery::checked_path_with_metadata(
+            options.source_root.context("Missing source root")?,track)?;
+        return Ok((path,Some(meta)))
+    }
     let path=selected_source_path(options,track)?;
     if let Some(retry)=retry{
         return retry.checked_source(&path,options.source_root.context("Missing improvement source root")?)
+            .map(|path|(path,None))
     }
-    Ok(path)
+    Ok((path,None))
+}
+
+fn initial_source_stat(path:&Path,meta:Option<&std::fs::Metadata>,track:&str,
+    summary:&mut ScanSummary)->Result<(i64,i64)>{
+    let performance=summary.semantic_admission.as_mut().map(|a|&mut a.performance);
+    let seconds=performance.map(|p|{
+        if meta.is_some(){
+            p.initial_stat_reused+=1;
+            p.initial_path_component_checks+=track.split('/').count();
+        }else{p.initial_stat_calls+=1;}
+        &mut p.source_stat_seconds
+    });
+    measure_admission_step(seconds,||match meta{
+        Some(meta)=>crate::batch::file_stat_from_metadata(path,meta),
+        None=>crate::batch::file_stat(path),
+    })
 }
 
 fn retry_stat_matches(evidence:Option<crate::improvement_plan::RetryEvidence>,state:(i64,i64),
@@ -1592,9 +1619,9 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         summary.checked += 1;
         scan_status(progress, &summary, started, options.dry_run, false);
         let Some(evidence)=selected_for_scan(conn.as_ref(),&track,&profiles,&options,retry.as_ref(),&mut summary)? else{continue};
-        let path = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.path_resolution_seconds),
+        let (path,initial_metadata) = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.path_resolution_seconds),
             ||retry_source_path(&options,&track,retry.as_ref())) {
-            Ok(path) => path,
+            Ok(source) => source,
             Err(e) => {
                 if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
                     crate::scan_history::record(conn.as_ref().unwrap(),run_id,&track,None,"mapping_failed",None,Some(&e))?;
@@ -1604,8 +1631,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                 continue;
             }
         };
-        let state = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.source_stat_seconds),
-                ||crate::batch::file_stat(&path)) {
+        let state = match initial_source_stat(&path,initial_metadata.as_ref(),&track,&mut summary) {
             Ok(stat) => stat,
             Err(error) => {
                 if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
@@ -1938,9 +1964,9 @@ fn scan_parallel(
             summary.checked += 1;
             scan_status(progress, &summary, started, false, false);
             let Some(evidence)=selected_for_scan(Some(&conn),&track,&profiles,&options,retry,&mut summary)? else{continue};
-            let path = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.path_resolution_seconds),
+            let (path,initial_metadata) = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.path_resolution_seconds),
                 ||retry_source_path(&options,&track,retry)) {
-                Ok(path) => path,
+                Ok(source) => source,
                 Err(err) => {
                     if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;}
                     summary.failures += 1;
@@ -1948,8 +1974,7 @@ fn scan_parallel(
                     continue;
                 }
             };
-            let state = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.source_stat_seconds),
-                ||crate::batch::file_stat(&path)) {
+            let state = match initial_source_stat(&path,initial_metadata.as_ref(),&track,&mut summary) {
                 Ok(state) => state,
                 Err(err) => {
                     if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;}

@@ -60,12 +60,53 @@ pub(crate) struct SourceEvidence {
     before_sha256: String,
 }
 
+/// Counts explicit API calls, not physical I/O requests or SMB round trips.
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct OperationMetrics {
+    pub calls: usize,
+    pub seconds: f64,
+}
+
+impl OperationMetrics {
+    fn add(&mut self, other: Self) {
+        self.calls += other.calls;
+        self.seconds += other.seconds;
+    }
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct SourceFsMetrics {
+    pub open: OperationMetrics,
+    pub handle_metadata: OperationMetrics,
+    pub path_metadata: OperationMetrics,
+    pub canonicalize: OperationMetrics,
+}
+
+impl SourceFsMetrics {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.open.add(other.open);
+        self.handle_metadata.add(other.handle_metadata);
+        self.path_metadata.add(other.path_metadata);
+        self.canonicalize.add(other.canonicalize);
+    }
+}
+
+fn measured_operation<T>(metrics: Option<&mut OperationMetrics>, f: impl FnOnce() -> T) -> T {
+    if let Some(metrics) = metrics {
+        metrics.calls += 1;
+        measured(Some(&mut metrics.seconds), f)
+    } else {
+        f()
+    }
+}
+
 /// Actual logical bytes read, not physical storage or network traffic.
 #[derive(Debug, Default)]
 pub(crate) struct SourceReadMetrics {
     pub bytes_read: u64,
     pub read_seconds: f64,
     pub sha256_seconds: f64,
+    pub fs: SourceFsMetrics,
 }
 
 fn measured<T>(seconds: Option<&mut f64>, f: impl FnOnce() -> T) -> T {
@@ -93,11 +134,14 @@ impl SourceEvidence {
     fn begin_inner(
         path: &Path, expected: Option<(i64, i64)>, mut metrics: Option<&mut SourceReadMetrics>,
     ) -> Result<Self> {
-        let mut file = File::open(path)
+        let mut file = measured_operation(metrics.as_deref_mut().map(|m| &mut m.fs.open),
+            || File::open(path))
             .with_context(|| format!("Cannot open original audio source {}", path.display()))?;
-        let before = FileStamp::read(&file.metadata()?)?;
+        let before = FileStamp::read(&measured_operation(
+            metrics.as_deref_mut().map(|m| &mut m.fs.handle_metadata), || file.metadata())?)?;
         before.verify_scan_stat(expected)?;
-        let canonical = fs::canonicalize(path)
+        let canonical = measured_operation(metrics.as_deref_mut().map(|m| &mut m.fs.canonicalize),
+            || fs::canonicalize(path))
             .context("Cannot resolve audio path before decode")?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
@@ -111,9 +155,12 @@ impl SourceEvidence {
         }
         // This also protects the pre-read itself against ordinary edits or
         // path replacement while the initial hash is being calculated.
-        if FileStamp::read(&file.metadata()?)? != before
-            || FileStamp::read(&fs::metadata(path)?)? != before
-            || fs::canonicalize(path)? != canonical
+        if FileStamp::read(&measured_operation(
+                metrics.as_deref_mut().map(|m| &mut m.fs.handle_metadata), || file.metadata())?)? != before
+            || FileStamp::read(&measured_operation(
+                metrics.as_deref_mut().map(|m| &mut m.fs.path_metadata), || fs::metadata(path))?)? != before
+            || measured_operation(metrics.as_deref_mut().map(|m| &mut m.fs.canonicalize),
+                || fs::canonicalize(path))? != canonical
         {
             bail!("Audio source changed while hashing before decode");
         }
@@ -139,9 +186,23 @@ impl SourceEvidence {
     pub(crate) fn verify_still_current(
         &self, expected: Option<(i64, i64)>,
     ) -> Result<()> {
-        let current = FileStamp::read(&fs::metadata(&self.path)?)?;
+        self.verify_inner(expected, None)
+    }
+
+    pub(crate) fn verify_measured(
+        &self, expected: Option<(i64, i64)>, metrics: &mut SourceFsMetrics,
+    ) -> Result<()> {
+        self.verify_inner(expected, Some(metrics))
+    }
+
+    fn verify_inner(
+        &self, expected: Option<(i64, i64)>, mut metrics: Option<&mut SourceFsMetrics>,
+    ) -> Result<()> {
+        let current = FileStamp::read(&measured_operation(
+            metrics.as_deref_mut().map(|m| &mut m.path_metadata), || fs::metadata(&self.path))?)?;
         if current != self.stamp
-            || fs::canonicalize(&self.path)? != self.canonical
+            || measured_operation(metrics.as_deref_mut().map(|m| &mut m.canonicalize),
+                || fs::canonicalize(&self.path))? != self.canonical
         {
             bail!("Audio source changed between analysis and storage");
         }
@@ -192,6 +253,14 @@ mod tests {
         assert!(metrics.sha256_seconds.is_finite() && metrics.sha256_seconds >= 0.0);
         assert_eq!(proof.sha256(), ordinary.sha256());
         assert_eq!(proof.sha256(), format!("{:x}", Sha256::digest(&bytes)));
+        proof.verify_measured(Some(state), &mut metrics.fs).unwrap();
+        assert_eq!(metrics.fs.open.calls, 1);
+        assert_eq!(metrics.fs.handle_metadata.calls, 2);
+        assert_eq!(metrics.fs.path_metadata.calls, 2);
+        assert_eq!(metrics.fs.canonicalize.calls, 3);
+        for op in [&metrics.fs.open, &metrics.fs.handle_metadata, &metrics.fs.path_metadata, &metrics.fs.canonicalize] {
+            assert!(op.seconds.is_finite() && op.seconds >= 0.0);
+        }
         proof.verify_still_current(Some(state)).unwrap();
         fs::remove_file(path).unwrap();
     }
