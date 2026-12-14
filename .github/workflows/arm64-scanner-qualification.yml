@@ -95,7 +95,11 @@ jobs:
             mkdir -p /build/fixture
             g++-14 -std=c++17 -O2 -Wall -Wextra -o /build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
             export ESSENTIA_IPC_FIXTURE_EXE=/build/fixture/essentia-ipc-fixture
-            cargo clean -p essentia-analyser --target aarch64-unknown-linux-gnu
+            # Only clean previously restored compiled output. On a cold
+            # target this command needlessly resolves dependencies.
+            if test -d /build/target/aarch64-unknown-linux-gnu; then
+              cargo clean --locked -p essentia-analyser --target aarch64-unknown-linux-gnu
+            fi
             cargo test --locked --target aarch64-unknown-linux-gnu
             cargo build --locked --release --target aarch64-unknown-linux-gnu
             exe="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/essentia-analyser"
@@ -111,7 +115,7 @@ jobs:
             "$exe" scan-features --help
             "$exe" probe-source-guard --help
             PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_cross_platform_source_check.py
-            cargo clean -p essentia-analyser --target aarch64-unknown-linux-gnu
+            cargo clean --locked -p essentia-analyser --target aarch64-unknown-linux-gnu
           '
       - name: Make cache paths readable and record size
         if: always()
@@ -120,6 +124,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/arm64-cargo" "$RUNNER_TEMP/arm64-build"
           du -sh "$RUNNER_TEMP/arm64-cargo/"* "$RUNNER_TEMP/arm64-build/"* || true
       - name: Save Cargo and ORT downloads after successful validation
+        continue-on-error: true
         if: success() && inputs.clean != true && steps.downloads.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v4
         with:
@@ -129,6 +134,7 @@ jobs:
             ${{ runner.temp }}/arm64-build/download-cache
           key: ${{ steps.downloads.outputs.cache-primary-key }}
       - name: Save compiled locked dependencies after successful validation
+        continue-on-error: true
         if: success() && inputs.clean != true && steps.compiled.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/cache/save@v4
         with:
