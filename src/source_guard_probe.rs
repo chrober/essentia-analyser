@@ -1,6 +1,6 @@
 //! Bounded diagnostic comparison of source guards, without admission or ONNX.
 use crate::{batch, library_discovery, source_guard::{self, SourceEvidence, SourceFsMetrics, SourceReadMetrics}};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs::File, io::Read, path::Path, time::Instant};
 
@@ -11,7 +11,13 @@ const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Variant { Baseline, Coalesced }
+pub(crate) enum Variant {
+    Baseline,
+    Coalesced,
+    /// Windows only: actual file identity and final path from one reopened handle.
+    #[cfg(windows)]
+    HandleIdentity,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +71,7 @@ pub(crate) struct ProbeReport {
     operations: SourceFsMetrics,
     admission_performed: bool,
     audio_inference_performed: bool,
-    limitations: [&'static str; 3],
+    limitations: [&'static str; 4],
 }
 
 pub(crate) fn run(root: &Path, manifest_path: &Path, variant: Variant) -> Result<ProbeReport> {
@@ -88,7 +94,8 @@ fn run_manifest(root: &Path, manifest: &Manifest, variant: Variant) -> Result<Pr
         limitations: [
             "Diagnostic source guard only; no SQLite, profile validation or admission.",
             "Planned byte budget assumes stable source size; logical bytes are not measured NAS traffic.",
-            "Coalesced variant has fewer post-read observations; neither variant is an atomic snapshot.",
+            "Coalesced and handle-identity candidates have fewer independent path observations; no variant is an atomic snapshot.",
+            "Handle-identity variant requires usable Windows FileIdInfo and normalized handle path support; unsupported queries fail.",
         ],
     };
     for t in &manifest.tracks {
@@ -107,6 +114,8 @@ fn run_manifest(root: &Path, manifest: &Manifest, variant: Variant) -> Result<Pr
                 matches
             }
             Variant::Coalesced => source_guard::probe_coalesced_hash(&path, state, &t.sha256, &mut metrics)?,
+            #[cfg(windows)]
+            Variant::HandleIdentity => source_guard::probe_handle_identity_hash(&path, state, &t.sha256, &mut metrics)?,
         };
         report.source_guard_seconds += at.elapsed().as_secs_f64();
         if matches { report.matches += 1; } else { report.mismatches += 1; }
@@ -123,6 +132,34 @@ fn run_manifest(root: &Path, manifest: &Manifest, variant: Variant) -> Result<Pr
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn handle_identity_variant_is_reported_with_separate_operation_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        fs::write(&path, b"fixture").unwrap();
+        let (file_size, modified_ns) = batch::file_stat(&path).unwrap();
+        let mut manifest = Manifest { tracks: vec![Track {
+            track: "song.mp3".into(), file_size, modified_ns,
+            sha256: crate::sha256_file(&path).unwrap(),
+        }] };
+        let report = run_manifest(dir.path(), &manifest, Variant::HandleIdentity).unwrap();
+        assert_eq!(report.matches, 1);
+        assert_eq!(report.mismatches, 0);
+        assert_eq!(report.bytes_read, 7);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["variant"], "handle_identity");
+        assert_eq!(value["operations"]["identity_open"]["calls"], 1);
+        assert_eq!(value["operations"]["file_identity"]["calls"], 2);
+        assert_eq!(value["operations"]["handle_final_path"]["calls"], 1);
+        assert_eq!(value["operations"]["canonicalize"]["calls"], 1);
+        assert_eq!(value["operations"]["path_metadata"]["calls"], 0);
+        manifest.tracks[0].sha256 = "0".repeat(64);
+        let report = run_manifest(dir.path(), &manifest, Variant::HandleIdentity).unwrap();
+        assert_eq!(report.mismatches, 1);
+        assert_eq!(report.matches, 0);
+    }
 
     #[test]
     fn both_variants_compare_the_same_expected_source_and_count_operations() {
