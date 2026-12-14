@@ -264,6 +264,7 @@ def verify_files(directory):
 
 
 def loader_list(directory, m):
+    require(":" not in str(directory), "Bundle directory cannot contain a loader path separator")
     require(sys.platform == "linux" and m["platform"] == f"linux-{platform.machine()}-gnu",
             "Verification must run on matching native Linux architecture")
     preload = Path("/etc/ld.so.preload")
