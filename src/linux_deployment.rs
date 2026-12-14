@@ -96,7 +96,7 @@ fn checked_manifest(exe: &Path) -> Result<(Manifest, String)> {
     let loader_name = Path::new(loader).file_name().unwrap().to_str().unwrap();
     if m.schema_version != 1 || m.platform != format!("linux-{}-gnu", std::env::consts::ARCH)
         || m.interpreter != loader || m.release_approved || m.license_inventory_complete
-        || !name_ok(&m.worker_executable) || exe.file_name().and_then(|n| n.to_str()) != Some(&m.worker_executable)
+        || !name_ok(&m.worker_executable) || exe.file_name().and_then(|n| n.to_str()) != Some(m.worker_executable.as_str())
         || m.files.is_empty() || m.files.len() > 256 || !m.files.contains_key(&m.worker_executable)
         || !sorted_unique(&m.system_needed) || !m.system_needed.iter().any(|n| n == loader_name)
         || m.system_needed.iter().any(|n| !name_ok(n) || !system(n, loader)) {
@@ -134,8 +134,8 @@ fn checked_manifest(exe: &Path) -> Result<(Manifest, String)> {
             else { host.insert(dep.clone()); }
         }
     }
-    if seen != m.files.keys().cloned().collect() ||
-        host != m.system_needed.iter().cloned().collect() {
+    if seen != m.files.keys().cloned().collect::<BTreeSet<_>>() ||
+        host != m.system_needed.iter().cloned().collect::<BTreeSet<_>>() {
         bail!("Extraneous native inventory");
     }
     Ok((m, format!("{:x}", Sha256::digest(&raw))))
@@ -216,7 +216,7 @@ pub(crate) fn verify(exe: &Path) -> Result<serde_json::Value> {
                 bail!("Unexpected loaded object: {n}");
             }
             let actual = p.canonicalize()?;
-            if actual.starts_with(dir) || (n == Path::new(loader).file_name().unwrap().to_string_lossy()
+            if actual.starts_with(dir) || (Path::new(loader).file_name().and_then(|n| n.to_str()) == Some(n.as_str())
                 && actual != Path::new(loader).canonicalize()?) {
                 bail!("Unexpected host loader resolution");
             }
