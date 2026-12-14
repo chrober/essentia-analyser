@@ -5,8 +5,8 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
-use std::{collections::{BTreeMap,BTreeSet}, fs::File, io::Read, path::Path};
-use crate::{profile_identity::{Recipe,PIPELINE_REVISION},source_guard::SourceEvidence};
+use std::{collections::{BTreeMap,BTreeSet}, fs::File, io::Read, path::Path, time::Instant};
+use crate::{profile_identity::{Recipe,PIPELINE_REVISION},source_guard::{SourceEvidence,SourceReadMetrics}};
 
 const MAX_POLICY_BYTES:u64=4*1024*1024;
 const MAX_BUNDLE_BYTES:u64=32*1024*1024;
@@ -179,6 +179,31 @@ pub struct Admission{
     policies:Vec<SingleAdmission>,
     pub policy_sha256:String,
 }
+/// Cumulative coordinator timings, measured only with an admission policy.
+#[derive(Debug,Default,Serialize)]
+pub(crate) struct AdmissionPerformance{
+    pub initial_validation_seconds:f64,
+    pub source_selection_seconds:f64,
+    pub setup_and_maintenance_seconds:f64,
+    pub path_resolution_seconds:f64,
+    pub source_stat_seconds:f64,
+    pub admission_path_validation_seconds:f64,
+    pub evaluated_tracks:usize,
+    /// Evaluation wall time excluding the source verification callbacks.
+    /// Includes SQLite, JSON/feature validation and policy matching.
+    pub stored_evidence_seconds:f64,
+    pub source_verification_seconds:f64,
+    /// Logical reads, which may be served from a filesystem cache.
+    pub source_read_seconds:f64,
+    pub source_sha256_seconds:f64,
+    /// Remaining source-guard time (including open/stat/path checks).
+    pub source_guard_overhead_seconds:f64,
+    /// Successful full reads, including rejected hashes and repeat reads
+    /// for distinct independently reviewed policies.
+    pub source_hash_checks:usize,
+    pub source_bytes_read:u64,
+}
+
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Decision{NotApplicable,Admitted,Withheld(WithheldReason)}
 
@@ -281,7 +306,7 @@ impl SingleAdmission {
     /// paths continue down the ordinary scanner path; foreign-key tracks are
     /// never scheduled for replacement by this policy.
     fn evaluate(&self,conn:&Connection,track:&str,state:(i64,i64),destination:Option<&str>,
-        verify:&impl Fn(&str)->Result<bool>)->Result<Decision>{
+        verify:&mut impl FnMut(&str)->Result<bool>)->Result<Decision>{
         let source=&self.policy.source;
         let mut member=None;
         let mut attempt=None;
@@ -428,13 +453,34 @@ impl Admission{
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn evaluate(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64))->Result<Decision>{
-        self.evaluate_with(conn,track,state,None,&|hash|{
-            let proof=SourceEvidence::begin(path,Some(state))?;
-            if proof.sha256()!=hash{return Ok(false)}
-            proof.verify_still_current(Some(state))?;
-            Ok(true)
-        })
+        self.evaluate_measured(conn,track,path,state,&mut AdmissionPerformance::default())
+    }
+
+    pub(crate) fn evaluate_measured(&self,conn:&Connection,track:&str,path:&Path,state:(i64,i64),
+        performance:&mut AdmissionPerformance)->Result<Decision>{
+        let started=Instant::now();
+        let mut verification_seconds=0.0;
+        let decision=self.evaluate_with(conn,track,state,None,&mut |hash|{
+            let verification_started=Instant::now();
+            let mut reads=SourceReadMetrics::default();
+            let proof=SourceEvidence::begin_measured(path,Some(state),&mut reads)?;
+            let matches=proof.sha256()==hash;
+            if matches{proof.verify_still_current(Some(state))?}
+            let elapsed=verification_started.elapsed().as_secs_f64();
+            verification_seconds+=elapsed;
+            performance.source_verification_seconds+=elapsed;
+            performance.source_read_seconds+=reads.read_seconds;
+            performance.source_sha256_seconds+=reads.sha256_seconds;
+            performance.source_guard_overhead_seconds+=(elapsed-reads.read_seconds-reads.sha256_seconds).max(0.0);
+            performance.source_hash_checks+=1;
+            performance.source_bytes_read+=reads.bytes_read;
+            Ok(matches)
+        })?;
+        performance.evaluated_tracks+=1;
+        performance.stored_evidence_seconds+=(started.elapsed().as_secs_f64()-verification_seconds).max(0.0);
+        Ok(decision)
     }
 
     /// Relocation proves the old stored identity using the new file's exact
@@ -442,7 +488,7 @@ impl Admission{
     pub(crate) fn evaluate_relocation(&self,conn:&Connection,old:&str,stored_state:(i64,i64),
         new:&str,new_state:(i64,i64),proof:&SourceEvidence)->Result<Decision>{
         if stored_state.0!=new_state.0{return Ok(Decision::Withheld(WithheldReason::SourceStatMismatch))}
-        self.evaluate_with(conn,old,stored_state,Some(new),&|hash|{
+        self.evaluate_with(conn,old,stored_state,Some(new),&mut |hash|{
             if proof.sha256()!=hash{return Ok(false)}
             proof.verify_still_current(Some(new_state))?;
             Ok(true)
@@ -450,7 +496,7 @@ impl Admission{
     }
 
     fn evaluate_with(&self,conn:&Connection,track:&str,state:(i64,i64),destination:Option<&str>,
-        verify:&impl Fn(&str)->Result<bool>)->Result<Decision>{
+        verify:&mut impl FnMut(&str)->Result<bool>)->Result<Decision>{
         let target=&self.policies[0].policy.target.identity.keys;
         let mut stmt=conn.prepare_cached("SELECT model_id,model_key FROM feature_tracks
             WHERE track_file=?1 AND model_id IN ('genre','moodtheme')")?;
@@ -751,7 +797,7 @@ mod tests{
         populate(&conn,&p,"song.mp3",state,audio,false);
         a.check_db(&conn).unwrap();
         assert_eq!(a.evaluate(&conn,"song.mp3",&path,state).unwrap(),Decision::Admitted);
-        assert_eq!(a.evaluate_with(&conn,"song.mp3",state,None,&|_|Ok(false)).unwrap(),
+        assert_eq!(a.evaluate_with(&conn,"song.mp3",state,None,&mut |_|Ok(false)).unwrap(),
             Decision::Withheld(WithheldReason::SourceHashMismatch));
         assert_eq!(a.evaluate(&conn,"new.mp3",&path,state).unwrap(),Decision::NotApplicable);
         assert_eq!(a.evaluate(&conn,"song.mp3",&path,(state.0,state.1+1)).unwrap(),Decision::Withheld(WithheldReason::SourceStatMismatch));
@@ -847,6 +893,17 @@ mod tests{
             assert_eq!(summary["semantic_admission"]["member_policy_sha256s"].as_array().unwrap().len(),2);
             assert_eq!(summary["semantic_admission"]["withheld_tracks"],0);
             assert_eq!(summary["semantic_admission"]["withheld_reasons"],serde_json::json!({}));
+            let performance=&summary["semantic_admission"]["performance"];
+            assert_eq!(performance["evaluated_tracks"],2);
+            assert_eq!(performance["source_hash_checks"],2);
+            assert_eq!(performance["source_bytes_read"],(2*audio.len()) as u64);
+            for field in ["initial_validation_seconds","source_selection_seconds","setup_and_maintenance_seconds",
+                "path_resolution_seconds","source_stat_seconds","admission_path_validation_seconds",
+                "stored_evidence_seconds","source_verification_seconds","source_read_seconds",
+                "source_sha256_seconds","source_guard_overhead_seconds"]{
+                let value=performance[field].as_f64().unwrap();
+                assert!(value.is_finite()&&value>=0.0,"{field}: {value}");
+            }
             assert_eq!(summary["up_to_date"],2);assert_eq!(summary["pending"],0);
             assert_eq!(summary["analyzed"],0);assert_eq!(summary["model_sessions_initialized"],false);
             if dry_run{assert_eq!(before,fs::read(&db).unwrap())}
@@ -863,6 +920,10 @@ mod tests{
         let summary=serde_json::to_value(features::scan(make_options(1,true,true),&mut progress).unwrap()).unwrap();
         assert_eq!(summary["semantic_admission"]["withheld_tracks"],1);
         assert_eq!(summary["semantic_admission"]["withheld_reasons"],serde_json::json!({"missing_producing_attempt_link":1}));
+        let performance=&summary["semantic_admission"]["performance"];
+        assert_eq!(performance["evaluated_tracks"],2);
+        assert_eq!(performance["source_hash_checks"],1);
+        assert_eq!(performance["source_bytes_read"],audio.len() as u64);
         assert_eq!(summary["semantic_admission"]["admitted_tracks"],1);
         assert_eq!(summary["pending"],0);
         assert_eq!(summary["model_sessions_initialized"],false);
