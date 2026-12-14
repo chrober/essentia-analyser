@@ -1,7 +1,7 @@
 //! Opt-in, capability-based classification heads sharing one EffNet embedding pass.
 //! No source music or Bliss database is ever opened for writing.
 use anyhow::{bail, Context, Result};
-use ort::{session::Session, value::TensorRef};
+use ort::{session::{builder::GraphOptimizationLevel, Session}, value::TensorRef};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -231,6 +231,43 @@ pub struct InferenceProfile {
     pub patch_aggregation_seconds: f64,
 }
 
+/// Encoder-only experiment; never selected by normal scan construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderGraphLevel {
+    #[default]
+    Inherited,
+    Basic,
+    Extended,
+    Layout,
+    All,
+}
+
+impl EncoderGraphLevel {
+    fn ort_level(self) -> Option<GraphOptimizationLevel> {
+        match self {
+            Self::Inherited => None,
+            Self::Basic => Some(GraphOptimizationLevel::Level1),
+            Self::Extended => Some(GraphOptimizationLevel::Level2),
+            Self::Layout => Some(GraphOptimizationLevel::Level3),
+            Self::All => Some(GraphOptimizationLevel::All),
+        }
+    }
+}
+
+pub const MAX_OPERATOR_TRACE_PATCHES: usize = 16;
+
+#[derive(Debug, Serialize)]
+pub struct EncoderDiagnosticReport {
+    pub schema_version: u32,
+    pub graph_level: EncoderGraphLevel,
+    pub ort_build_info: String,
+    pub trace_file: Option<String>,
+    pub encoder_session_load_seconds: f64,
+    pub head_session_load_seconds: BTreeMap<String, f64>,
+    pub persistence_qualified: bool,
+}
+
 #[derive(Serialize)]
 pub struct FeatureReport {
     pub schema_version: u32,
@@ -244,6 +281,8 @@ pub struct FeatureReport {
     pub timings: Timing,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_profile: Option<InferenceProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoder_diagnostics: Option<EncoderDiagnosticReport>,
     pub classifications: BTreeMap<String, ClassificationResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder_diagnostics: Option<crate::essentia_worker::DecoderDiagnostics>,
@@ -254,6 +293,9 @@ pub struct FeatureEngine {
     heads: Vec<(Profile, Session)>,
     embedding_enabled: bool,
     profile_inference: bool,
+    encoder_diagnostic: Option<(EncoderGraphLevel, Option<PathBuf>)>,
+    encoder_session_load_seconds: f64,
+    head_session_load_seconds: BTreeMap<String, f64>,
     last_song_embedding: Option<crate::song_embedding::SongEmbedding>,
     load_secs: f64,
     counted_load: bool,
@@ -316,21 +358,50 @@ impl FeatureEngine {
     pub fn with_backend(
         profiles: Vec<Profile>, threads: usize, backend: &BackendChoice,
     ) -> Result<Self> {
+        Self::with_encoder_diagnostics(profiles, threads, backend, None, None)
+    }
+
+    /// Only the standalone diagnostic CLI may construct experimental sessions.
+    pub fn with_encoder_diagnostics(
+        profiles: Vec<Profile>, threads: usize, backend: &BackendChoice,
+        graph: Option<EncoderGraphLevel>, trace_dir: Option<&Path>,
+    ) -> Result<Self> {
         if profiles.is_empty() || threads == 0 {
             bail!("At least one model and one inference thread required");
         }
         let started = Instant::now();
         let env = feature_environment()?;
-        let encoder = Session::builder(env)?
+        let diagnostic = graph.is_some() || trace_dir.is_some();
+        let graph = graph.unwrap_or_default();
+        let at = diagnostic.then(Instant::now);
+        let mut builder = Session::builder(env)?
             .with_intra_threads(threads)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .commit_from_file(&profiles[0].encoder_path)?;
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(level) = graph.ort_level() {
+            builder = builder.with_optimization_level(level)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        let trace_root = if let Some(dir) = trace_dir {
+            // Require a new directory; never overwrite another diagnostic.
+            std::fs::create_dir(dir).context("Create fresh encoder trace directory")?;
+            let dir = dir.canonicalize()?;
+            builder = builder.with_profiling(dir.join("encoder"))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(dir)
+        } else { None };
+        let encoder = builder.commit_from_file(&profiles[0].encoder_path)?;
+        let encoder_session_load_seconds = at.map(|t| t.elapsed().as_secs_f64()).unwrap_or_default();
         let mut heads = Vec::new();
+        let mut head_session_load_seconds = BTreeMap::new();
         for profile in profiles {
+            let at = diagnostic.then(Instant::now);
             let session = Session::builder(env)?
                 .with_intra_threads(threads)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .commit_from_file(&profile.head_path)?;
+            if let Some(at) = at {
+                head_session_load_seconds.insert(profile.descriptor.id.clone(), at.elapsed().as_secs_f64());
+            }
             heads.push((profile, session));
         }
         let frontend = match backend {
@@ -343,6 +414,8 @@ impl FeatureEngine {
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
             embedding_enabled: false, profile_inference: false, last_song_embedding: None,
+            encoder_diagnostic: diagnostic.then_some((graph, trace_root)),
+            encoder_session_load_seconds, head_session_load_seconds,
             preprocessing: backend.preprocessing() })
     }
 
@@ -362,6 +435,11 @@ impl FeatureEngine {
 
     pub fn analyze(&mut self, path: &Path, max_patches: Option<usize>) -> Result<FeatureReport> {
         self.last_song_embedding = None;
+        if self.encoder_diagnostic.as_ref().is_some_and(|(_, dir)| dir.is_some())
+            && !matches!(max_patches, Some(n) if (1..=MAX_OPERATOR_TRACE_PATCHES).contains(&n))
+        {
+            bail!("Encoder operator trace requires 1..={MAX_OPERATOR_TRACE_PATCHES} patches");
+        }
         if !path.is_file() {
             bail!("Audio file does not exist: {}", path.display());
         }
@@ -491,6 +569,24 @@ impl FeatureEngine {
             )?);
         }
         let hash_seconds = at_hash.elapsed().as_secs_f64();
+        // Finalize the trace after inference. Trace runs are diagnostic only.
+        let encoder_diagnostics = if let Some((graph, trace_root)) = &self.encoder_diagnostic {
+            let trace_file = if let Some(root) = trace_root {
+                let name = self.encoder.end_profiling()?;
+                let actual = PathBuf::from(name).canonicalize()?;
+                if !actual.is_file() || !actual.starts_with(root) {
+                    bail!("Unexpected encoder trace output path");
+                }
+                Some(actual.display().to_string())
+            } else { None };
+            Some(EncoderDiagnosticReport {
+                schema_version: 1, graph_level: *graph,
+                ort_build_info: ort::info().to_owned(), trace_file,
+                encoder_session_load_seconds: self.encoder_session_load_seconds,
+                head_session_load_seconds: self.head_session_load_seconds.clone(),
+                persistence_qualified: false,
+            })
+        } else { None };
         Ok(FeatureReport {
             schema_version: 3, preprocessing_version: self.preprocessing,
             aggregation: AGGREGATION,
@@ -503,7 +599,7 @@ impl FeatureEngine {
                 inference_seconds,
                 total_seconds: started.elapsed().as_secs_f64() + model_load_seconds,
             },
-            inference_profile, classifications, decoder_diagnostics,
+            inference_profile, encoder_diagnostics, classifications, decoder_diagnostics,
         })
     }
 }
@@ -555,6 +651,7 @@ pub fn persist(
     db_path: &Path, track_key: &str, report: &FeatureReport,
     state: Option<(i64, i64)>,
 ) -> Result<()> {
+    reject_diagnostic_persistence(report)?;
     let mut conn = storage::open_scan_db(db_path)?;
     persist_into(&mut conn, track_key, report, state)
 }
@@ -566,10 +663,18 @@ fn persist_into(
     persist_with_history(conn, track_key, report, state, None)
 }
 
+fn reject_diagnostic_persistence(report: &FeatureReport) -> Result<()> {
+    if report.encoder_diagnostics.is_some() {
+        bail!("Experimental encoder diagnostics cannot be persisted");
+    }
+    Ok(())
+}
+
 fn persist_with_history(
     conn: &mut Connection, track_key: &str, report: &FeatureReport,
     state: Option<(i64,i64)>, run_id: Option<i64>,
 ) -> Result<()> {
+    reject_diagnostic_persistence(report)?;
     if track_key.is_empty() || track_key.trim() != track_key || track_key.contains('\0') {
         bail!("Invalid exact Bliss track key");
     }
@@ -2267,6 +2372,7 @@ mod tests {
             schema_version: 3, preprocessing_version: PREPROCESSING,
             decoder_diagnostics: None,
             inference_profile: None,
+            encoder_diagnostics: None,
             aggregation: AGGREGATION, audio_path: "track.flac".to_owned(),
             audio_sha256: "c".repeat(64), sample_rate: 16000,
             patches_analyzed: 5, threads: 1,
@@ -2301,6 +2407,32 @@ mod tests {
         assert_eq!(profile["encoder"]["calls"], 5);
         assert_eq!(profile["heads"]["genre"]["calls"], 5);
         assert_eq!(on, off);
+    }
+
+    #[test]
+    fn encoder_diagnostics_are_optional_and_rejected_before_database_open() {
+        let mut report = fake_report();
+        assert!(serde_json::to_value(&report).unwrap().get("encoder_diagnostics").is_none());
+        assert!(EncoderGraphLevel::Inherited.ort_level().is_none());
+        assert!(matches!(EncoderGraphLevel::Basic.ort_level(), Some(GraphOptimizationLevel::Level1)));
+        assert!(matches!(EncoderGraphLevel::Extended.ort_level(), Some(GraphOptimizationLevel::Level2)));
+        assert!(matches!(EncoderGraphLevel::Layout.ort_level(), Some(GraphOptimizationLevel::Level3)));
+        assert!(matches!(EncoderGraphLevel::All.ort_level(), Some(GraphOptimizationLevel::All)));
+        report.encoder_diagnostics = Some(EncoderDiagnosticReport {
+            schema_version: 1, graph_level: EncoderGraphLevel::All,
+            ort_build_info: "fixture".into(), trace_file: None,
+            encoder_session_load_seconds: 0.1, head_session_load_seconds: BTreeMap::new(),
+            persistence_qualified: false,
+        });
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["encoder_diagnostics"]["graph_level"], "all");
+        assert_eq!(value["encoder_diagnostics"]["persistence_qualified"], false);
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("must-not-exist.db");
+        assert!(persist(&db, "track.mp3", &report, None).is_err());
+        assert!(!db.exists());
+        let mut conn = Connection::open_in_memory().unwrap();
+        assert!(persist_with_history(&mut conn, "track.mp3", &report, None, None).is_err());
     }
 
     fn test_profiles(report: &FeatureReport) -> Vec<Profile> {
