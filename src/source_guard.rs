@@ -191,9 +191,26 @@ pub(crate) fn probe_handle_identity_hash(
     Ok(matches)
 }
 
+/// Explicit legacy API diagnostic, not an automatic fallback.
+#[cfg(windows)]
+pub(crate) fn probe_legacy_identity_hash(
+    path: &Path, state: (i64, i64), expected_hash: &str, metrics: &mut SourceReadMetrics,
+) -> Result<bool> {
+    let mut pending = SourceEvidence::read_pending(path, Some(state), Some(metrics))?;
+    let matches = pending.digest(Some(metrics)) == expected_hash;
+    pending.check_windows_identity_with(&mut metrics.fs, windows_identity::legacy_file_id)?;
+    Ok(matches)
+}
+
 #[cfg(windows)]
 impl PendingSource {
     fn check_windows_identity(&self, metrics: &mut SourceFsMetrics) -> Result<()> {
+        self.check_windows_identity_with(metrics, windows_identity::file_id)
+    }
+
+    fn check_windows_identity_with<T: PartialEq>(
+        &self, metrics: &mut SourceFsMetrics, query: impl Fn(&File) -> Result<T>,
+    ) -> Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_READ_ATTRIBUTES, FILE_SHARE_READ|WRITE|DELETE, and
         // FILE_FLAG_OPEN_REPARSE_POINT. No new write/rename exclusion.
@@ -211,9 +228,9 @@ impl PendingSource {
             bail!("Audio source changed or became a reparse point");
         }
         let original_id = measured_operation(Some(&mut metrics.file_identity),
-            || windows_identity::file_id(&self.file))?;
+            || query(&self.file))?;
         let current_id = measured_operation(Some(&mut metrics.file_identity),
-            || windows_identity::file_id(&current))?;
+            || query(&current))?;
         if original_id != current_id {
             bail!("Audio source file identity changed after hashing");
         }
@@ -241,8 +258,33 @@ mod windows_identity {
         identifier: [u8; 16],
     }
 
+    // BY_HANDLE_FILE_INFORMATION contains thirteen DWORDs; FILETIME is
+    // two DWORDs, with four-byte alignment. No pointer-sized members.
+    #[repr(C)]
+    struct LegacyInfo {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        number_of_links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct LegacyFileId {
+        volume_serial: u32,
+        index: u64,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void, info: *mut LegacyInfo,
+        ) -> i32;
         fn GetFileInformationByHandleEx(
             file: *mut c_void, class: i32, info: *mut c_void, size: u32,
         ) -> i32;
@@ -263,6 +305,23 @@ mod windows_identity {
         let id = unsafe { id.assume_init() };
         if id.identifier == [0; 16] { bail!("Windows returned an unusable all-zero file ID"); }
         Ok(id)
+    }
+
+    pub(super) fn legacy_file_id(file: &File) -> Result<LegacyFileId> {
+        let mut info = MaybeUninit::<LegacyInfo>::uninit();
+        // SAFETY: live borrowed file handle and correctly laid-out writable
+        // BY_HANDLE_FILE_INFORMATION storage. Read only on API success.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("Windows legacy file information unavailable");
+        }
+        let info = unsafe { info.assume_init() };
+        let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+        if index == 0 { bail!("Windows returned an unusable all-zero legacy file index"); }
+        if info.attributes & (0x10 | 0x400) != 0 {
+            bail!("Windows legacy file information reports directory or reparse point");
+        }
+        Ok(LegacyFileId { volume_serial: info.volume_serial, index })
     }
 
     pub(super) fn final_path(file: &File) -> Result<PathBuf> {
@@ -494,6 +553,43 @@ mod tests {
         assert_ne!(windows_identity::file_id(&pending.file).unwrap(),
             windows_identity::file_id(&replacement).unwrap());
         let err = pending.check_windows_identity(&mut SourceFsMetrics::default()).unwrap_err();
+        assert!(err.to_string().contains("file identity changed"), "{err:#}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_legacy_identity_rejects_same_stat_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        fs::write(&path, b"ABCD").unwrap();
+        let state = file_state(&path);
+        let hash = format!("{:x}", Sha256::digest(b"ABCD"));
+        let mut metrics = SourceReadMetrics::default();
+        assert!(probe_legacy_identity_hash(&path, state, &hash, &mut metrics).unwrap());
+        assert_eq!(metrics.bytes_read, 4);
+        assert_eq!(metrics.fs.open.calls, 1);
+        assert_eq!(metrics.fs.identity_open.calls, 1);
+        assert_eq!(metrics.fs.handle_metadata.calls, 3);
+        assert_eq!(metrics.fs.file_identity.calls, 2);
+        assert_eq!(metrics.fs.handle_final_path.calls, 1);
+        assert_eq!(metrics.fs.path_metadata.calls, 0);
+        assert_eq!(metrics.fs.canonicalize.calls, 1);
+        assert!(!probe_legacy_identity_hash(&path, state, &"0".repeat(64),
+            &mut SourceReadMetrics::default()).unwrap());
+
+        let mut pending = SourceEvidence::read_pending(&path, Some(state), None).unwrap();
+        let _ = pending.digest(None);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::rename(&path, dir.path().join("original.mp3")).unwrap();
+        fs::write(&path, b"WXYZ").unwrap();
+        File::options().write(true).open(&path).unwrap().set_times(
+            fs::FileTimes::new().set_modified(modified)).unwrap();
+        assert_eq!(file_state(&path), state, "negative control requires identical stats");
+        let replacement = File::open(&path).unwrap();
+        assert_ne!(windows_identity::legacy_file_id(&pending.file).unwrap(),
+            windows_identity::legacy_file_id(&replacement).unwrap());
+        let err = pending.check_windows_identity_with(&mut SourceFsMetrics::default(),
+            windows_identity::legacy_file_id).unwrap_err();
         assert!(err.to_string().contains("file identity changed"), "{err:#}");
     }
 
