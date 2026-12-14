@@ -41,6 +41,13 @@ fn candidate(path: &Path) -> bool {
 /// Recheck discovered path components before admitting work. Never follow
 /// links below the root. This is not an atomic filesystem snapshot.
 pub fn checked_path(root: &Path, key: &str) -> Result<PathBuf> {
+    checked_path_with_metadata(root, key).map(|(path, _)| path)
+}
+
+/// Return the leaf metadata obtained by the same component-by-component
+/// validation. The caller may use this immediate snapshot for the initial
+/// scan stat; it is not a cache or evidence of later source stability.
+pub(crate) fn checked_path_with_metadata(root: &Path, key: &str) -> Result<(PathBuf, fs::Metadata)> {
     if !portable_key(key) { bail!("Unsafe discovered track key"); }
     let mut path = root.to_path_buf();
     let mut parts = key.split('/').peekable();
@@ -52,8 +59,11 @@ pub fn checked_path(root: &Path, key: &str) -> Result<PathBuf> {
             || (parts.peek().is_none() && !meta.is_file()) {
             bail!("Discovered source is no longer a regular in-root file: {}", path.display());
         }
+        if parts.peek().is_none() {
+            return Ok((path, meta));
+        }
     }
-    Ok(path)
+    unreachable!("portable keys contain at least one path component")
 }
 
 #[derive(Debug)]
@@ -145,6 +155,25 @@ mod tests {
         assert!(discover(root, &["../escape".into()], |_,_| Ok(())).is_err());
     }
     #[test]
+    fn checked_leaf_metadata_matches_initial_stat_and_is_not_cached() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let path = root.join("Artist/Album/one.mp3");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"initial").unwrap();
+        let (resolved, meta) = checked_path_with_metadata(root, "Artist/Album/one.mp3").unwrap();
+        assert_eq!(resolved, path);
+        let state = crate::batch::file_stat_from_metadata(&resolved, &meta).unwrap();
+        assert_eq!(state, crate::batch::file_stat(&resolved).unwrap());
+        fs::write(&path, b"changed size").unwrap();
+        let (_, new_meta) = checked_path_with_metadata(root, "Artist/Album/one.mp3").unwrap();
+        assert_ne!(state.0, new_meta.len() as i64);
+        assert!(crate::source_guard::SourceEvidence::begin(&path, Some(state)).is_err());
+        assert!(checked_path_with_metadata(root, "Artist/Album").is_err());
+        assert!(checked_path_with_metadata(root, "../escape").is_err());
+    }
+
+    #[test]
     fn missing_empty_and_cancelled_discovery_fail() {
         let temp = tempfile::tempdir().unwrap();
         assert!(discover(temp.path(), &[], |_,_| Ok(())).is_err());
@@ -168,5 +197,7 @@ mod tests {
         assert_eq!(r.tracks, ["a.wav"]);
         assert_eq!(r.skipped_links, 2);
         assert!(checked_path(&root, "alias.wav").is_err());
+        assert!(checked_path_with_metadata(&root, "alias.wav").is_err());
+        assert!(checked_path_with_metadata(&root, "loop/a.wav").is_err());
     }
 }
