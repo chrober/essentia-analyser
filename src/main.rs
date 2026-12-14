@@ -154,6 +154,9 @@ enum Action {
         threads: usize,
         #[arg(long)]
         json: bool,
+        /// Include per-model host elapsed timings in standalone JSON output.
+        #[arg(long, requires = "json", conflicts_with = "db")]
+        profile_inference: bool,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
@@ -513,7 +516,7 @@ fn main() -> Result<()> {
         }
         Action::AnalyzeFeatures {
             source, models_dir, registry, models, audio_backend,
-            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming, max_patches, threads, json, db, track_key,
+            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming, max_patches, threads, json, profile_inference, db, track_key,
         } => {
             if (container_recovery || native_pcm_streaming) && db.is_some() {
                 bail!("Recovery or PCM streaming persistence requires scan-features so the producing attempt and recipe are recorded; use standalone analysis without --db for a probe");
@@ -527,6 +530,7 @@ fn main() -> Result<()> {
             let mut profiles = features::load_profiles(&models_dir, registry.as_deref(), &models)?;
             features::retarget_profiles(&mut profiles, &backend)?;
             let mut engine = features::FeatureEngine::with_backend(profiles, threads, &backend)?;
+            if profile_inference { engine.request_inference_profile(); }
             let (report, evidence) = if db.is_some() || container_recovery || native_pcm_streaming {
                 let (report, proof) = source_guard::analyse_checked(&source, None,
                     || engine.analyze(&source, max_patches),
