@@ -361,7 +361,7 @@ inference, change admission conditions, or change verification concurrency.
 | `source_selection_seconds` | Track selection, including filesystem discovery or manifest validation as appropriate. |
 | `setup_and_maintenance_seconds` | Database setup, additional writable-run gate/history where applicable, and optional catalogue reconciliation/cleanup. |
 | `path_resolution_seconds` | Cumulative initial per-track source mapping/path validation. |
-| `source_stat_seconds` | Cumulative per-track file-stat calls, including unavailable sources. |
+| `source_stat_seconds` | Cumulative per-track initial stat conversion or separate file-stat calls, including unavailable sources. When leaf metadata is reused, the I/O is attributed to path resolution. |
 | `admission_path_validation_seconds` | Cumulative additional admission-path safety validation. |
 | `evaluated_tracks` | Completed direct per-track admission evaluations, including NotApplicable and withheld outcomes. |
 | `stored_evidence_seconds` | Cumulative evaluation duration minus source-verification callbacks; includes SQLite, feature/JSON checks, and policy matching, not pure SQLite query time. |
@@ -395,3 +395,44 @@ fractions and whole-scan throughput. Record storage/cache conditions and
 process priority for comparisons. Do not equate read time with physical
 NAS latency or use these measurements to waive content checks. This change
 does not authorize a new target binary or introduce a persistent proof cache.
+
+### Initial source-stat reuse and detailed filesystem costs
+
+Ordinary filesystem-selected tracks (including admission scans) reuse the
+fresh leaf metadata from component-wise path validation to obtain file size
+and modification time. This saves one explicit `metadata(path)` call per
+track on that path. No directory or file metadata is cached between tracks.
+Manifest/Bliss mapping and improvement-specific retry keep a separate stat.
+The initial snapshot is taken at the leaf check, immediately before
+conversion, rather than at a second following stat. It is not a guarantee
+of source stability. As before, normal incremental stat-based reuse is not
+a full byte identity check. Source guards, additional admission path
+validation and pre/post-hash checks are not removed or weakened by a cache.
+Concurrent filesystem changes can race with the initial snapshot, as with
+the earlier separate stat; this is not an atomic filesystem snapshot.
+
+Additional admission performance fields:
+- `initial_stat_calls`, `initial_stat_reused`: counts of separate initial
+  stat attempts and fresh leaf metadata conversions.
+- `initial_path_component_checks`, `admission_path_component_checks`: counts
+  of explicit component metadata checks in completed ordinary filesystem
+  initial validations and completed additional admission path validations,
+  respectively. Their durations are included in the existing corresponding
+  path timing fields. Failed path walks and manifest/discovery operations
+  are not included in these counts.
+- `source_guard_operations`: nested `open`, `handle_metadata`,
+  `path_metadata`, `canonicalize` counters, each with `calls` and
+  `seconds`. These cover completed direct admission verification callbacks,
+  not relocation or ordinary analysis. One successful matching hash
+  verification normally calls open once, handle metadata twice, path
+  metadata twice, and canonicalize three times. Mismatching hashes do not
+  perform the final successful-match recheck.
+
+The guard operation durations are a subset of source_guard_overhead_seconds
+and must not be added again. Counts are application-level API calls, not
+physical disk or network requests. There is no measured wall-time speedup
+yet. Do not remove independent admission path checks, post-read guard
+checks, or canonicalization on the assumption they are redundant; evaluate
+their costs and safety separately, including concurrent path replacement,
+symlinks/reparse points, and supported filesystems. No persistent cache,
+additional worker pool, policy or schema change is introduced.
