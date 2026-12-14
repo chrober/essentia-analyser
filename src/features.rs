@@ -277,6 +277,7 @@ impl FeatureEngine {
         if profiles.is_empty() || threads == 0 {
             bail!("At least one model and one inference thread required");
         }
+        crate::cpu_budget::verify_self()?;
         let started = Instant::now();
         let env = feature_environment()?;
         let encoder = Session::builder(env)?
@@ -291,6 +292,7 @@ impl FeatureEngine {
                 .commit_from_file(&profile.head_path)?;
             heads.push((profile, session));
         }
+        crate::cpu_budget::verify_self()?;
         let frontend = match backend {
             BackendChoice::Rust => None,
             BackendChoice::Essentia { executable, deployment_sha256, timeout_seconds, decoder_policy, container_recovery, patch_streaming, pcm_streaming, .. } =>
@@ -315,6 +317,7 @@ impl FeatureEngine {
 
     pub fn analyze(&mut self, path: &Path, max_patches: Option<usize>) -> Result<FeatureReport> {
         self.last_song_embedding = None;
+        crate::cpu_budget::verify_self()?;
         if !path.is_file() {
             bail!("Audio file does not exist: {}", path.display());
         }
@@ -412,6 +415,7 @@ impl FeatureEngine {
             )?);
         }
         let hash_seconds = at_hash.elapsed().as_secs_f64();
+        crate::cpu_budget::verify_self()?;
         Ok(FeatureReport {
             schema_version: 3, preprocessing_version: self.preprocessing,
             aggregation: AGGREGATION,
@@ -701,6 +705,8 @@ pub struct ScanSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<crate::parallel::PriorityDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_budget: Option<crate::cpu_budget::BudgetReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<ScanDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     missing_cleanup: Option<crate::missing_cleanup::CleanupReport>,
@@ -735,6 +741,9 @@ impl AdmissionSummary{
 }
 
 impl ScanSummary {
+    pub fn set_cpu_budget(&mut self, report: crate::cpu_budget::BudgetReport) {
+        self.cpu_budget=Some(report);
+    }
     pub fn set_priority_diagnostics(&mut self, report: crate::parallel::PriorityDiagnostics) {
         self.priority = Some(report);
     }
@@ -1596,7 +1605,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
-        priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
+        priority: None, cpu_budget: None, diagnostics: None, missing_cleanup, track_reconciliation,
         semantic_admission:admission_summary(admission.as_ref(),admission_performance),
         improvement_reanalysis:improvement_summary(retry.as_ref()),
     };
@@ -1881,7 +1890,7 @@ fn scan_parallel(
         missing_files: 0, failures: 0, decoder_rejected: 0, decoder_warned_accepted: 0, limit_reached: false, cancelled: false,
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
-        priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
+        priority: None, cpu_budget: None, diagnostics: None, missing_cleanup, track_reconciliation,
         semantic_admission:admission_summary(admission,admission_performance),
         improvement_reanalysis:improvement_summary(retry),
     };
