@@ -108,6 +108,18 @@ class LinuxBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsafe bundle name"):
             pack.verify_files(self.bundle)
 
+    def test_rust_cli_agrees_with_python_and_rejects_tamper(self):
+        scanner = os.environ.get("ESSENTIA_SCANNER_EXE")
+        if not scanner:
+            self.skipTest("Rust scanner not supplied")
+        self.package()
+        command = [scanner, "verify-linux-deployment", "--executable", str(self.bundle / "worker")]
+        actual = json.loads(subprocess.check_output(command, text=True))
+        self.assertEqual(actual, pack.verify_loader(self.bundle))
+        library = self.bundle / "libinner.so.1"
+        library.write_bytes(library.read_bytes() + b"tamper")
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
     def test_loader_environment_is_sanitized(self):
         self.package()
         old = os.environ.get("LD_LIBRARY_PATH")
