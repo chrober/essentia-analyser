@@ -724,6 +724,7 @@ struct AdmissionSummary {
     admitted_tracks:usize,
     withheld_tracks:usize,
     withheld_reasons:std::collections::BTreeMap<&'static str,usize>,
+    performance:crate::semantic_admission::AdmissionPerformance,
 }
 
 impl AdmissionSummary{
@@ -1373,8 +1374,19 @@ fn scan_profile_gate(conn:&Connection,profiles:&[Profile],options:&ScanOptions<'
     else{check_profile_gate(conn,profiles,options.reanalyse,options.allow_profile_migration,options.dry_run)}
 }
 
-fn admission_summary(admission:Option<&crate::semantic_admission::Admission>)->Option<AdmissionSummary>{
-    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),member_policy_sha256s:p.member_pins(),admitted_tracks:0,withheld_tracks:0,withheld_reasons:Default::default()})
+fn admission_summary(admission:Option<&crate::semantic_admission::Admission>,
+    performance:crate::semantic_admission::AdmissionPerformance)->Option<AdmissionSummary>{
+    admission.map(|p|AdmissionSummary{policy_sha256:p.policy_sha256.clone(),member_policy_sha256s:p.member_pins(),
+        admitted_tracks:0,withheld_tracks:0,withheld_reasons:Default::default(),performance})
+}
+
+fn measure_admission_step<T>(seconds:Option<&mut f64>,op:impl FnOnce()->T)->T{
+    if let Some(seconds)=seconds{
+        let started=Instant::now();
+        let value=op();
+        *seconds+=started.elapsed().as_secs_f64();
+        value
+    }else{op()}
 }
 
 fn withheld_relocation(track:&str,summary:&mut ScanSummary,progress:&mut ScanProgress)->bool{
@@ -1395,9 +1407,11 @@ fn handle_admission(conn:Option<&Connection>,options:&ScanOptions<'_>,
     let conn=conn.context("Runtime admission requires an existing v4 database")?;
     // Even in manifest mode, independently reject descendant links/reparse
     // points before reading source bytes for admission.
-    let path=crate::library_discovery::checked_path(options.source_root.context("Missing source root")?,track)?;
+    let performance=&mut summary.semantic_admission.as_mut().expect("admission summary").performance;
+    let path=measure_admission_step(Some(&mut performance.admission_path_validation_seconds),
+        ||crate::library_discovery::checked_path(options.source_root.context("Missing source root")?,track))?;
     use crate::semantic_admission::Decision;
-    match policy.evaluate(conn,track,&path,state)?{
+    match policy.evaluate_measured(conn,track,&path,state,performance)?{
         Decision::NotApplicable=>Ok(false),
         Decision::Admitted=>{
             summary.semantic_admission.as_mut().expect("admission summary").admitted_tracks+=1;
@@ -1513,7 +1527,13 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     progress.check_cancel()?;
     progress.event_phase("selecting_sources");
     progress.phase(format_args!("SCAN: selecting source tracks"));
+    let selection_started=Instant::now();
+    let mut admission_performance=crate::semantic_admission::AdmissionPerformance{
+        initial_validation_seconds:selection_started.duration_since(started).as_secs_f64(),
+        ..Default::default()
+    };
     let tracks = selected_tracks(&options, progress)?;
+    admission_performance.source_selection_seconds=selection_started.elapsed().as_secs_f64();
     progress.check_cancel()?;
     progress.phase(format_args!("SCAN: {} selected tracks; {}",
         tracks.len(), if options.dry_run { "read-only preview" } else { "incremental scan" }));
@@ -1525,8 +1545,9 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         bail!("Parallel analysis requires --threads 1 to avoid ONNX oversubscription");
     }
     if options.workers > 1 && !options.dry_run {
-        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref(),retry.as_ref());
+        return scan_parallel(options, profiles, tracks, started, progress,admission.as_ref(),retry.as_ref(),admission_performance);
     }
+    let setup_started=Instant::now();
     let mut conn = if options.dry_run {
         storage::open_readonly_scan_db(options.db)?
     } else {
@@ -1538,6 +1559,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         Some(start_history(db, &options, &profiles, progress)?)
     };
     let (track_reconciliation,missing_cleanup)=reconcile_catalogue(conn.as_mut(),&options,&profiles,&tracks,run_id,progress,admission.as_ref())?;
+    admission_performance.setup_and_maintenance_seconds=setup_started.elapsed().as_secs_f64();
     let mut engine = None;
     let mut summary = ScanSummary {
         model_ids: profiles.iter().map(|p| p.descriptor.id.clone()).collect(),
@@ -1548,7 +1570,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
-        semantic_admission:admission_summary(admission.as_ref()),
+        semantic_admission:admission_summary(admission.as_ref(),admission_performance),
         improvement_reanalysis:improvement_summary(retry.as_ref()),
     };
     progress.event_phase(if options.dry_run { "previewing" } else { "analysing" });
@@ -1570,7 +1592,8 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
         summary.checked += 1;
         scan_status(progress, &summary, started, options.dry_run, false);
         let Some(evidence)=selected_for_scan(conn.as_ref(),&track,&profiles,&options,retry.as_ref(),&mut summary)? else{continue};
-        let path = match retry_source_path(&options,&track,retry.as_ref()) {
+        let path = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.path_resolution_seconds),
+            ||retry_source_path(&options,&track,retry.as_ref())) {
             Ok(path) => path,
             Err(e) => {
                 if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
@@ -1581,7 +1604,8 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
                 continue;
             }
         };
-        let state = match crate::batch::file_stat(&path) {
+        let state = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.source_stat_seconds),
+                ||crate::batch::file_stat(&path)) {
             Ok(stat) => stat,
             Err(error) => {
                 if let Some(run_id) = run_id.filter(|_|retry.is_none()) {
@@ -1800,13 +1824,16 @@ fn scan_parallel(
     progress: &mut ScanProgress,
     admission:Option<&crate::semantic_admission::Admission>,
     retry:Option<&crate::improvement_plan::RetrySelection>,
+    mut admission_performance:crate::semantic_admission::AdmissionPerformance,
 ) -> Result<ScanSummary> {
     use std::sync::{mpsc, Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let setup_started=Instant::now();
     let mut conn = storage::open_scan_db(options.db)?;
     scan_profile_gate(&conn,&profiles,&options,admission)?;
     let run_id = start_history(&conn,&options,&profiles,progress)?;
     let (track_reconciliation,missing_cleanup)=reconcile_catalogue(Some(&mut conn),&options,&profiles,&tracks,Some(run_id),progress,admission)?;
+    admission_performance.setup_and_maintenance_seconds=setup_started.elapsed().as_secs_f64();
     // Scan capacity is fixed at startup, independent of the number of
     // remaining songs or temporarily idle workers.
     let pool_size = options.workers.min(tracks.len()).max(1);
@@ -1829,7 +1856,7 @@ fn scan_parallel(
         elapsed_seconds: 0.0, model_sessions_initialized: false,
         experimental_results: true,
         priority: None, diagnostics: None, missing_cleanup, track_reconciliation,
-        semantic_admission:admission_summary(admission),
+        semantic_admission:admission_summary(admission,admission_performance),
         improvement_reanalysis:improvement_summary(retry),
     };
 
@@ -1911,7 +1938,8 @@ fn scan_parallel(
             summary.checked += 1;
             scan_status(progress, &summary, started, false, false);
             let Some(evidence)=selected_for_scan(Some(&conn),&track,&profiles,&options,retry,&mut summary)? else{continue};
-            let path = match retry_source_path(&options,&track,retry) {
+            let path = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.path_resolution_seconds),
+                ||retry_source_path(&options,&track,retry)) {
                 Ok(path) => path,
                 Err(err) => {
                     if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"mapping_failed",None,Some(&err))?;}
@@ -1920,7 +1948,8 @@ fn scan_parallel(
                     continue;
                 }
             };
-            let state = match crate::batch::file_stat(&path) {
+            let state = match measure_admission_step(summary.semantic_admission.as_mut().map(|a|&mut a.performance.source_stat_seconds),
+                ||crate::batch::file_stat(&path)) {
                 Ok(state) => state,
                 Err(err) => {
                     if retry.is_none(){crate::scan_history::record(&conn,run_id,&track,None,"source_unavailable",None,Some(&err))?;}
