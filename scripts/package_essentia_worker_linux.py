@@ -277,19 +277,24 @@ def loader_list(directory, m):
 
 
 def loader_object_lines(text, arch):
-    """Exclude at most one kernel pseudo-object, never a named dependency.
+    """Normalize a narrowly defined trusted glibc trace presentation.
 
-    Bookworm's ARM64 explicit loader can print its vDSO as an address-only
-    line. Preserve the full regular dependency/host closure checks below.
+    Actual Bookworm ARM64 --list output contains a leading address-only
+    record AND a named vDSO. Do not equate the two or hide named objects.
+    All manifest and actual file-backed closure checks still apply.
     """
     vdso_seen = False
+    first = True
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
-        named = re.fullmatch(r"linux-vdso\.so\.1\s+\(0x[0-9a-fA-F]+\)", line)
-        anonymous = arch == "aarch64" and re.fullmatch(r"\(0x[0-9a-fA-F]+\)", line)
-        if named or anonymous:
+        if arch == "aarch64" and re.fullmatch(r"\(0x[0-9a-fA-F]+\)", line):
+            require(first, "Unexpected non-leading anonymous loader record")
+            first = False
+            continue
+        first = False
+        if re.fullmatch(r"linux-vdso\.so\.1\s+\(0x[0-9a-fA-F]+\)", line):
             require(not vdso_seen, "Duplicate loader pseudo-object")
             vdso_seen = True
             continue
