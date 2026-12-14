@@ -568,3 +568,38 @@ Do not activate solely from stable-file performance results. Review
 concurrent-change cases, Windows/NAS capability and measured end-to-end
 costs before selecting a production checkpoint. No additional parallelism,
 policy/schema changes or generalization approvals are introduced.
+
+### Explicit legacy Windows identity diagnostic
+
+Some network filesystems reject FileIdInfo even though the older
+GetFileInformationByHandle API can provide consistent file indexes.
+The Windows-only `probe-source-guard --variant legacy-identity` selects
+that older API explicitly. It compares the volume serial number and
+combined high/low 64-bit file index of the two simultaneously open
+handles. The same stat, reparse and normalized-final-path checks,
+full-file hash comparison and operation accounting as the 128-bit
+handle-identity variant are retained. The API's additional directory
+and reparse attributes are checked, and a zero file index is rejected.
+An unsupported or failed query is an error; no implicit downgrade
+from the 128-bit API is performed. As with the existing diagnostic,
+the identity query occurs at the post-read checkpoint, not a preflight.
+Use a small metadata-only capability test before a larger comparison.
+
+A consistent sample is not a guarantee of filesystem-wide uniqueness.
+Microsoft notes that 64-bit indexes are not necessarily unique on ReFS
+and network servers can return partial information. A future automatic
+selection policy would require provider-specific evidence, must prefer
+128-bit IDs where usable, and must never retry an identity mismatch,
+access failure or unexpected I/O error with a weaker API. Do not mix
+the ID namespaces or persist them across sessions.
+
+The legacy variant adds no calls relative to the 128-bit diagnostic.
+It is not enabled in admission, analysis or relocation. Tests on
+Windows cover matching and mismatching digests, operation accounting,
+and replacement with different bytes at identical size and timestamp
+while the original handle remains open. CI fixtures are local; a
+read-only NAS capability test does not establish replacement safety
+on the NAS. No performance gain or production fallback is claimed.
+
+References: [BY_HANDLE_FILE_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information)
+and [GetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle).
