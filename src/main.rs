@@ -2,6 +2,7 @@ mod preprocess;
 mod audio_decode;
 mod storage;
 mod source_guard;
+mod source_guard_probe;
 mod engine;
 mod batch;
 mod library_discovery;
@@ -51,6 +52,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Bounded read-only source guard benchmark; no admission or inference.
+    ProbeSourceGuard {
+        #[arg(long)]
+        source_root: PathBuf,
+        /// JSON manifest of relative keys and expected file identities.
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, value_enum)]
+        variant: source_guard_probe::Variant,
+        /// Windows-only explicit process priority; otherwise unchanged.
+        #[arg(long, value_parser = ["low","below-normal","normal","above-normal","high"])]
+        priority: Option<String>,
+    },
     /// Classify diagnostic 1280-D embeddings using the ONNX 56-class head.
     /// This command does not read or modify music or SQLite databases.
     ClassifyEmbeddings {
@@ -385,6 +399,14 @@ fn analyze(
 
 fn main() -> Result<()> {
     match Cli::parse().action {
+        Action::ProbeSourceGuard { source_root, manifest, variant, priority } => {
+            let priority_report=parallel::configure_scan_priority(priority.as_deref(), false, false)?;
+            let report=source_guard_probe::run(&source_root,&manifest,variant)?;
+            let mut output=serde_json::to_value(&report)?;
+            output["priority"]=serde_json::to_value(priority_report)?;
+            println!("{}", serde_json::to_string(&output)?);
+            if report.mismatches!=0{bail!("Source guard probe found mismatching content")}
+        }
         Action::ClassifyEmbeddings { input_json, models_dir, threads } => {
             let diagnostic: serde_json::Value =
                 serde_json::from_reader(File::open(&input_json)?)?;
