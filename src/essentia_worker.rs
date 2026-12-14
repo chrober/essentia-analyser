@@ -285,7 +285,9 @@ impl BackendChoice {
                 let worker_sha256 = sha256_file(&executable)?;
                 #[cfg(windows)]
                 let deployment_sha256 = Some(verify_windows_deployment(&executable)?);
-                #[cfg(not(windows))]
+                #[cfg(target_os = "linux")]
+                let deployment_sha256 = crate::linux_deployment::optional_deployment_hash(&executable)?;
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let deployment_sha256 = None;
                 Ok(Self::Essentia {
                     executable, worker_sha256, deployment_sha256, timeout_seconds,
@@ -411,6 +413,7 @@ impl Drop for ChildIo {
 /// process, releasing a hung read or handshake on every supported platform.
 pub struct EssentiaWorker {
     executable: PathBuf,
+    verified_deployment: bool,
     child: Option<ChildIo>,
     timeout: Duration,
     decoder_policy: Option<DecoderPolicy>,
@@ -426,7 +429,20 @@ impl EssentiaWorker {
     }
 
     pub fn with_timeout(executable: PathBuf, timeout: Duration) -> Self {
-        Self { executable, child: None, timeout, decoder_policy: None, container_recovery: false, patch_streaming: false, pcm_streaming: false }
+        Self { executable, verified_deployment: false, child: None, timeout, decoder_policy: None, container_recovery: false, patch_streaming: false, pcm_streaming: false }
+    }
+
+    pub fn with_verified_deployment(mut self, verified: bool) -> Self {
+        self.verified_deployment = verified;
+        self
+    }
+
+    fn native_command(&self) -> Result<Command> {
+        if self.verified_deployment {
+            #[cfg(target_os = "linux")]
+            return crate::linux_deployment::command(&self.executable);
+        }
+        Ok(Command::new(&self.executable))
     }
 
     pub fn with_decoder_policy(mut self, policy: Option<DecoderPolicy>) -> Self {
@@ -465,7 +481,7 @@ impl EssentiaWorker {
         if cap > MAX_STREAM_PATCHES || max_patches == Some(0) { bail!("Invalid streaming patch cap"); }
         let path = path.as_bytes().to_vec();
         let started = Instant::now();
-        let mut command = Command::new(&self.executable);
+        let mut command = self.native_command()?;
         command.arg(if self.pcm_streaming { "--stream-audio" } else { "--stream-patches" }).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::parallel::configure_native_child_command(&mut command);
         let child = command.spawn().context("Failed to launch EFW2 worker")?;
@@ -550,7 +566,7 @@ impl EssentiaWorker {
     fn analyze_guarded(&mut self, path: Vec<u8>, cap: usize,
                        max_patches: Option<usize>, policy: DecoderPolicy) -> Result<NativePatches> {
         let started = Instant::now();
-        let mut command = Command::new(&self.executable);
+        let mut command = self.native_command()?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::parallel::configure_native_child_command(&mut command);
         let child = command.spawn().context("Failed to launch guarded native Essentia worker")?;
@@ -626,7 +642,7 @@ impl EssentiaWorker {
 
     fn start(&mut self) -> Result<()> {
         if self.child.is_some() { return Ok(()); }
-        let mut command = Command::new(&self.executable);
+        let mut command = self.native_command()?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         crate::parallel::configure_native_child_command(&mut command);
         let mut child = command.spawn().with_context(|| format!(
