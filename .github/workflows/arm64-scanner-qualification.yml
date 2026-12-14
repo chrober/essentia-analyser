@@ -12,23 +12,23 @@ concurrency:
   group: arm64-qualification-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
-  scanner-bookworm-arm64:
+  scanner-noble-arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Record actual native ARM runner and Bookworm image identity
+      - name: Record actual native ARM runner and Noble image identity
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
           git rev-parse HEAD
-          docker pull debian:bookworm-slim
-          docker image inspect debian:bookworm-slim --format '{{.Id}} {{.Architecture}} {{json .RepoDigests}}'
-          test "$(docker image inspect debian:bookworm-slim --format '{{.Architecture}}')" = arm64
-      - name: Build isolated Bookworm ARM64 toolchain
+          docker pull ubuntu:24.04
+          docker image inspect ubuntu:24.04 --format '{{.Id}} {{.Architecture}} {{json .RepoDigests}}'
+          test "$(docker image inspect ubuntu:24.04 --format '{{.Architecture}}')" = arm64
+      - name: Build isolated Noble ARM64 toolchain
         shell: bash
         run: |
           set -euo pipefail
@@ -43,19 +43,27 @@ jobs:
             test "$(dpkg --print-architecture)" = arm64
             rustc -Vv
             cargo -V
-            gcc --version
+            gcc-14 --version
+            g++-14 --version
+            pkg-config --modversion openssl
+            libstdcpp="$(g++-14 -print-file-name=libstdc++.so)"
+            test -f "$libstdcpp"
+            nm -D -C "$libstdcpp" > /tmp/libstdcpp-symbols.txt
+            grep -F "__cxa_call_terminate" /tmp/libstdcpp-symbols.txt
+            grep -F "_M_replace_cold" /tmp/libstdcpp-symbols.txt
             getconf GNU_LIBC_VERSION
             dpkg-query -W
             mkdir -p /build/fixture
-            c++ -std=c++17 -O2 -Wall -Wextra -o /build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
+            g++-14 -std=c++17 -O2 -Wall -Wextra -o /build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
             export ESSENTIA_IPC_FIXTURE_EXE=/build/fixture/essentia-ipc-fixture
-            cargo test --locked
+            cargo test --locked --target aarch64-unknown-linux-gnu
             cargo build --locked --release --target aarch64-unknown-linux-gnu
             exe="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/essentia-analyser"
             file "$exe"
             readelf -h "$exe"
             readelf -d "$exe"
-            readelf --version-info "$exe"
+            readelf --version-info "$exe" | tee /build/scanner-abi.txt
+            python3 -c "import re; from pathlib import Path; versions=[tuple(map(int,v.split(chr(46)))) for v in re.findall(r\"GLIBC_(\d+\.\d+)\",Path(\"/build/scanner-abi.txt\").read_text())]; assert versions and max(versions)<=(2,39), versions"
             sha256sum "$exe"
             ldd "$exe" | tee /build/scanner-ldd.txt
             ! grep -F "not found" /build/scanner-ldd.txt
