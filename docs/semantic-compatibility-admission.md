@@ -436,3 +436,62 @@ checks, or canonicalization on the assumption they are redundant; evaluate
 their costs and safety separately, including concurrent path replacement,
 symlinks/reparse points, and supported filesystems. No persistent cache,
 additional worker pool, policy or schema change is introduced.
+
+### Diagnostic comparison of adjacent direct-source guard checkpoints
+
+Direct admission currently hashes the original file, checks the open handle
+and resolved path, compares the digest, and (on a match) immediately
+checks the path again. No decoding or deferred writer work occurs between
+these adjacent post-read path observations. The analysis and relocation
+paths do have independent consumers, so their later checks must remain.
+
+The experimental coalesced candidate computes and compares the full digest
+while the original handle remains open, then performs one final handle and
+path stability checkpoint, also on a mismatching digest. It eliminates one
+path metadata call and one canonicalization per matching direct verification.
+This is a candidate with fewer independent observations, not proof of
+equivalence for every concurrent filesystem race. Neither version provides
+an atomic snapshot, and Windows handle identity is not strengthened here.
+The productive admission path still uses the baseline, including its
+separate recheck.
+
+Use the explicit diagnostic command to measure both variants in release
+builds without a model registry, worker, SQLite database, or runtime
+admission policy:
+
+```text
+essentia-analyser probe-source-guard --source-root <root> --manifest <json> --variant baseline
+essentia-analyser probe-source-guard --source-root <root> --manifest <json> --variant coalesced
+```
+
+On Windows add `--priority above-normal` for the same priority in both
+runs. The JSON manifest contains `tracks`, an array of objects with
+`track` (portable root-relative key), `file_size` (bytes),
+`modified_ns` (Unix epoch nanoseconds) and `sha256` (expected lowercase
+hexadecimal SHA-256). Use previously captured trusted source identities,
+not freshly generated hashes as substitutes for historical proof.
+The probe accepts at most 256 tracks, at most 64 MiB expected size each,
+at most 4 GiB total expected size, and a 1 MiB manifest. These are planned
+byte limits, not a hard read quota for concurrently growing files.
+It checks each path and expected stat before reading, aborts on I/O or
+stability errors, and reports mismatching content with a nonzero exit.
+It emits aggregate operation counts/times and no successful track list.
+It does not grant admission, initialize ONNX, recursively discover files,
+or write any audio/database state.
+
+Expected operation counts for one matching stable file, excluding the
+common initial path-component walk:
+
+| Operation | Baseline | Coalesced candidate |
+| --- | ---: | ---: |
+| Open | 1 | 1 |
+| Handle metadata | 2 | 2 |
+| Path metadata | 2 | 1 |
+| Canonicalize | 3 | 2 |
+
+For benchmarking use comparable disjoint size/locality cohorts with reversed
+variant order, or paired runs with explicitly reported cache bias. Do not
+claim a measured speedup from operation counts alone. Test normal and
+changed files, stale stats and path replacement. Production activation
+requires measurement and review of race semantics; no schema or policy
+change, new persistent cache or concurrency change is introduced.

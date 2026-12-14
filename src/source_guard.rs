@@ -120,6 +120,49 @@ fn measured<T>(seconds: Option<&mut f64>, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// The same open handle remains available until the post-read guard.
+struct PendingSource {
+    file: File,
+    path: PathBuf,
+    stamp: FileStamp,
+    canonical: PathBuf,
+    hasher: Sha256,
+}
+
+impl PendingSource {
+    fn check_after_read(&self, mut metrics: Option<&mut SourceReadMetrics>) -> Result<()> {
+        if FileStamp::read(&measured_operation(
+                metrics.as_deref_mut().map(|m| &mut m.fs.handle_metadata), || self.file.metadata())?)? != self.stamp
+            || FileStamp::read(&measured_operation(
+                metrics.as_deref_mut().map(|m| &mut m.fs.path_metadata), || fs::metadata(&self.path))?)? != self.stamp
+            || measured_operation(metrics.as_deref_mut().map(|m| &mut m.fs.canonicalize),
+                || fs::canonicalize(&self.path))? != self.canonical
+        {
+            bail!("Audio source changed while hashing before decode");
+        }
+        Ok(())
+    }
+
+    fn digest(&mut self, metrics: Option<&mut SourceReadMetrics>) -> String {
+        measured(metrics.map(|m| &mut m.sha256_seconds),
+            || format!("{:x}", std::mem::take(&mut self.hasher).finalize()))
+    }
+}
+
+/// Diagnostic candidate only. No deferred consumer or database write follows.
+/// Compare the full digest, then check the open handle and current path once
+/// at the final checkpoint, even for mismatching content. Unlike the
+/// baseline's two adjacent path observations, this has one post-read
+/// observation. Neither version provides an atomic filesystem snapshot.
+pub(crate) fn probe_coalesced_hash(
+    path: &Path, state: (i64, i64), expected_hash: &str, metrics: &mut SourceReadMetrics,
+) -> Result<bool> {
+    let mut pending = SourceEvidence::read_pending(path, Some(state), Some(metrics))?;
+    let matches = pending.digest(Some(metrics)) == expected_hash;
+    pending.check_after_read(Some(metrics))?;
+    Ok(matches)
+}
+
 impl SourceEvidence {
     pub(crate) fn begin(path: &Path, expected: Option<(i64, i64)>) -> Result<Self> {
         Self::begin_inner(path, expected, None)
@@ -134,6 +177,20 @@ impl SourceEvidence {
     fn begin_inner(
         path: &Path, expected: Option<(i64, i64)>, mut metrics: Option<&mut SourceReadMetrics>,
     ) -> Result<Self> {
+        let mut pending = Self::read_pending(path, expected, metrics.as_deref_mut())?;
+        // Preserve the production check sequence: post-read guard, digest
+        // finalization, and (where required) a separate consumer recheck.
+        pending.check_after_read(metrics.as_deref_mut())?;
+        let before_sha256 = pending.digest(metrics);
+        Ok(Self {
+            path: pending.path, canonical: pending.canonical, stamp: pending.stamp,
+            before_sha256,
+        })
+    }
+
+    fn read_pending(
+        path: &Path, expected: Option<(i64, i64)>, mut metrics: Option<&mut SourceReadMetrics>,
+    ) -> Result<PendingSource> {
         let mut file = measured_operation(metrics.as_deref_mut().map(|m| &mut m.fs.open),
             || File::open(path))
             .with_context(|| format!("Cannot open original audio source {}", path.display()))?;
@@ -153,22 +210,7 @@ impl SourceEvidence {
             measured(metrics.as_deref_mut().map(|m| &mut m.sha256_seconds),
                 || hasher.update(&buf[..n]));
         }
-        // This also protects the pre-read itself against ordinary edits or
-        // path replacement while the initial hash is being calculated.
-        if FileStamp::read(&measured_operation(
-                metrics.as_deref_mut().map(|m| &mut m.fs.handle_metadata), || file.metadata())?)? != before
-            || FileStamp::read(&measured_operation(
-                metrics.as_deref_mut().map(|m| &mut m.fs.path_metadata), || fs::metadata(path))?)? != before
-            || measured_operation(metrics.as_deref_mut().map(|m| &mut m.fs.canonicalize),
-                || fs::canonicalize(path))? != canonical
-        {
-            bail!("Audio source changed while hashing before decode");
-        }
-        Ok(Self {
-            path: path.to_owned(), canonical, stamp: before,
-            before_sha256: measured(metrics.as_deref_mut().map(|m| &mut m.sha256_seconds),
-                || format!("{:x}", hasher.finalize())),
-        })
+        Ok(PendingSource { file, path: path.to_owned(), stamp: before, canonical, hasher })
     }
 
     pub(crate) fn sha256(&self) -> &str { &self.before_sha256 }
@@ -263,6 +305,50 @@ mod tests {
         }
         proof.verify_still_current(Some(state)).unwrap();
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn coalesced_probe_preserves_digest_comparison_and_final_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        fs::write(&path, b"ABCD").unwrap();
+        let state = file_state(&path);
+        let hash = format!("{:x}", Sha256::digest(b"ABCD"));
+        let mut metrics = SourceReadMetrics::default();
+        assert!(probe_coalesced_hash(&path, state, &hash, &mut metrics).unwrap());
+        assert_eq!(metrics.bytes_read, 4);
+        assert_eq!(metrics.fs.open.calls, 1);
+        assert_eq!(metrics.fs.handle_metadata.calls, 2);
+        assert_eq!(metrics.fs.path_metadata.calls, 1);
+        assert_eq!(metrics.fs.canonicalize.calls, 2);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, b"WXYZ").unwrap();
+        File::options().write(true).open(&path).unwrap().set_times(
+            fs::FileTimes::new().set_modified(modified)).unwrap();
+        let changed_state = file_state(&path);
+        let mut metrics = SourceReadMetrics::default();
+        assert!(!probe_coalesced_hash(&path, changed_state, &hash, &mut metrics).unwrap());
+        assert_eq!(metrics.fs.path_metadata.calls, 1);
+        assert_eq!(metrics.fs.canonicalize.calls, 2);
+        assert!(probe_coalesced_hash(&path, (changed_state.0+1,changed_state.1),
+            &hash, &mut SourceReadMetrics::default()).is_err());
+        let mut pending = SourceEvidence::read_pending(&path, Some(changed_state), None).unwrap();
+        let _ = pending.digest(None);
+        fs::write(&path, b"changed after read").unwrap();
+        assert!(pending.check_after_read(None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalesced_final_checkpoint_rejects_replaced_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        fs::write(&path, b"ABCD").unwrap();
+        let mut pending = SourceEvidence::read_pending(&path, Some(file_state(&path)), None).unwrap();
+        let _ = pending.digest(None);
+        fs::rename(&path, dir.path().join("old.mp3")).unwrap();
+        fs::write(&path, b"ABCD").unwrap();
+        assert!(pending.check_after_read(None).is_err());
     }
 
     #[test]
