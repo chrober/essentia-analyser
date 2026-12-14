@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/arm64-scanner-qualification.yml'
       - 'docker/Dockerfile_arm64_qualification'
+      - 'src/linux_deployment.rs'
+      - 'scripts/package_essentia_worker_linux.py'
+      - 'tests/test_package_essentia_worker_linux.py'
   workflow_dispatch:
     inputs:
       clean:
@@ -95,6 +98,17 @@ jobs:
             mkdir -p /build/fixture
             g++-14 -std=c++17 -O2 -Wall -Wextra -o /build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
             export ESSENTIA_IPC_FIXTURE_EXE=/build/fixture/essentia-ipc-fixture
+            export DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1
+            dpkg-query -W > /tmp/packages-before-staging
+            apt-get update
+            apt-get install -y --no-install-recommends patchelf
+            dpkg-query -W > /tmp/packages-after-staging
+            test -z "$(comm -23 <(sort /tmp/packages-before-staging) <(sort /tmp/packages-after-staging))"
+            python3 scripts/package_essentia_worker_linux.py package \
+              --executable /build/fixture/essentia-ipc-fixture \
+              --library-dir /usr/lib/aarch64-linux-gnu \
+              --output /build/fixture/package
+            export ESSENTIA_LINUX_DEPLOYMENT_FIXTURE=/build/fixture/package/essentia-ipc-fixture
             # Only clean previously restored compiled output. On a cold
             # target this command needlessly resolves dependencies.
             if test -d /build/target/aarch64-unknown-linux-gnu; then
@@ -115,6 +129,7 @@ jobs:
             "$exe" scan-features --help
             "$exe" probe-source-guard --help
             PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_cross_platform_source_check.py
+            ESSENTIA_SCANNER_EXE="$exe" python3 -m unittest discover -s tests -p test_package_essentia_worker_linux.py
             cargo clean --locked -p essentia-analyser --target aarch64-unknown-linux-gnu
           '
       - name: Make cache paths readable and record size
@@ -142,3 +157,26 @@ jobs:
           key: ${{ steps.compiled.outputs.cache-primary-key }}
       # No artifact publication: this job uses the test-only IPC fixture,
       # not an original Essentia worker or a redistributable native bundle.
+
+  # The observed failure was on Bookworm, not Noble. Test the actual
+  # Bookworm ARM64 loader and compiled C dependency graph independently.
+  elf-bookworm-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify native Bookworm loader and transitive ELF closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          docker run --rm -v "$PWD:/src:ro" -w /src debian:bookworm-slim bash -ec '
+            export DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1
+            test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.36"
+            apt-get update
+            apt-get install -y --no-install-recommends gcc libc6-dev binutils patchelf python3
+            /lib/ld-linux-aarch64.so.1 --list /bin/true
+            python3 -m unittest discover -s tests -p test_package_essentia_worker_linux.py
+          '
