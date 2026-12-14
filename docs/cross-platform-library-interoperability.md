@@ -67,6 +67,9 @@ repositories.
 
 ### B. Controlled actual cross-platform analysis parity
 
+Follow the [Bliss-aligned ARM64 build qualification](arm64-build-qualification.md)
+for the container baseline, actual ARM execution and native deployment gates.
+
 First establish the actual ARM build and deployment inventory on the
 target architecture; do not substitute x86 emulation or Linux x86 CI for
 Raspberry Pi evidence. Pin scanner source/executable, native worker and

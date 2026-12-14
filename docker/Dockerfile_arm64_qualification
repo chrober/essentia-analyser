@@ -1,0 +1,19 @@
+# Native ARM64 qualification, retaining Bliss container and GNU target conventions.
+# Bookworm failed to link the locked prebuilt ORT archive; test Noble/GCC 14.
+# A moving base tag and apt repositories are deliberate for the first
+# capability test; the image digest and package versions are logged.
+FROM ubuntu:24.04
+
+ARG RUST_VERSION=1.100.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git build-essential gcc-14 g++-14 pkg-config python3 binutils file libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/opt/rustup
+ENV CARGO_HOME=/opt/cargo
+ENV PATH="/opt/cargo/bin:${PATH}"
+RUN curl --fail --location --retry 3 https://sh.rustup.rs | \
+    sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
+ENV CARGO_TARGET_DIR=/build/target
+ENV CC=gcc-14 CXX=g++-14 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=gcc-14
+WORKDIR /src
