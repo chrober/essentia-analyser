@@ -182,13 +182,16 @@ struct Evidence {
     system_files: BTreeMap<String, Entry>,
 }
 
-/// Parse trusted glibc trace output; allow one kernel pseudo-object only.
-/// ARM64 explicit loader traces can contain the address without a vDSO name.
+/// Normalize the leading address-only record observed in ARM64 glibc
+/// traces separately from the named vDSO. All file-backed objects must
+/// still pass the manifest and actual loader closure checks.
 fn loader_objects<'a>(text: &'a str, arch: &str) -> Result<Vec<&'a str>> {
     let mut result = Vec::new();
     let mut vdso_seen = false;
+    let mut first = true;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let (value, address) = if arch == "aarch64" && line.starts_with("(0x") {
+        let anonymous = arch == "aarch64" && line.starts_with("(0x");
+        let (value, address) = if anonymous {
             ("", &line[3..])
         } else {
             line.rsplit_once(" (0x").context("Unrecognized loader output")?
@@ -198,12 +201,15 @@ fn loader_objects<'a>(text: &'a str, arch: &str) -> Result<Vec<&'a str>> {
             bail!("Invalid loader address");
         }
         let value = value.trim();
-        if value == "linux-vdso.so.1" || (value.is_empty() && arch == "aarch64") {
+        if anonymous {
+            if !first { bail!("Unexpected non-leading anonymous loader record"); }
+        } else if value == "linux-vdso.so.1" {
             if vdso_seen { bail!("Duplicate loader pseudo-object"); }
             vdso_seen = true;
         } else {
             result.push(value);
         }
+        first = false;
     }
     Ok(result)
 }
@@ -299,7 +305,10 @@ mod tests {
         assert_eq!(loader_objects(&anonymous, "aarch64").unwrap(), vec![mapped]);
         assert!(loader_objects(&anonymous, "x86_64").is_err());
         assert!(loader_objects("(0x1)\n(0x2)", "aarch64").is_err());
-        assert!(loader_objects("(0x1)\nlinux-vdso.so.1 (0x2)", "aarch64").is_err());
+        assert!(loader_objects("(0x1)\nlinux-vdso.so.1 (0x2)", "aarch64").unwrap().is_empty());
+        assert_eq!(loader_objects(&format!("(0x1)\n{named}"), "aarch64").unwrap(), vec![mapped]);
+        assert!(loader_objects("linux-vdso.so.1 (0x1)\n(0x2)", "aarch64").is_err());
+        assert!(loader_objects("linux-vdso.so.1 (0x1)\nlinux-vdso.so.1 (0x2)", "aarch64").is_err());
         for malformed in ["(0x)", "(0xg)", "(0x123) extra", "libc.so.6 => not found"] {
             assert!(loader_objects(malformed, "aarch64").is_err(), "{malformed}");
         }
