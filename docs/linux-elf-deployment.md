@@ -101,14 +101,20 @@ The first private combined ARM64 deployment build (run 49294278441)
 successfully rebuilt the Bookworm worker and found its original audio
 dependencies, but explicit glibc loader verification rejected an
 address-only line, `(0x0000ff4a283a0000)`. Direct ldd had reported a
-named linux-vdso.so.1. The trace parser now accepts at most one kernel
-pseudo-object: either the named vDSO, or on aarch64 only an address-only
-hexadecimal record. This is a narrow presentation normalization,
-consistent with the vDSO-like object output in glibc rtld.c; it does not
-exempt any declared file-backed dependency. Duplicate pseudo-objects,
-unknown named objects, unresolved paths, missing entries and malformed
-addresses still fail. The pseudo-object is not included in the hash;
-the manifest and all resolved file-backed libraries remain bound.
+named linux-vdso.so.1. The first proposed correction treated the
+anonymous record as an alternative vDSO spelling; the dedicated
+Bookworm ARM64 fixture run 49295209718 disproved that assumption.
+Its actual explicit loader output for /bin/true showed both an
+address-only first line and a separate named vDSO, followed by libc
+and the dynamic loader. The revised trace parser accepts at most one
+leading address-only hexadecimal record on aarch64 and separately at
+most one named vDSO. This normalizes the observed trace presentation
+without claiming that the unnamed record is the vDSO. No file-backed
+dependency is exempted: unknown named objects, unresolved paths,
+missing entries, repeated/non-leading anonymous records, duplicate
+vDSO entries and malformed addresses still fail. These address
+records do not enter the digest; manifest and resolved file hashes
+remain bound.
 
 The Bookworm ARM64 native ELF fixture is now a distinct CI gate; Noble
 ARM64 also packages the C++ IPC fixture and compares Python and Rust
