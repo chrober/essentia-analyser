@@ -36,10 +36,21 @@ jobs:
           set -euo pipefail
           mkdir -p build/fixture
           c++ -std=c++17 -O2 -Wall -Wextra -o build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
+      - name: Stage native ELF fixture with verified dependency closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends patchelf
+          python3 scripts/package_essentia_worker_linux.py package \
+            --executable build/fixture/essentia-ipc-fixture \
+            --library-dir /usr/lib/x86_64-linux-gnu \
+            --output build/fixture/linux-bundle
       - name: Run locked scanner unit tests with real native protocol fixture
         shell: bash
         env:
           ESSENTIA_IPC_FIXTURE_EXE: ${{ github.workspace }}/build/fixture/essentia-ipc-fixture
+          ESSENTIA_LINUX_DEPLOYMENT_FIXTURE: ${{ github.workspace }}/build/fixture/linux-bundle/essentia-ipc-fixture
         run: |
           set -euo pipefail
           cargo test --locked
@@ -63,6 +74,13 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_compare_profile_parity_evidence.py'
           python3 -m unittest discover -s tests -p 'test_review_profile_admission.py'
           python3 -m unittest discover -s tests -p 'test_cross_platform_source_check.py'
+      - name: Verify native Linux packager and Rust loader identity
+        shell: bash
+        env:
+          ESSENTIA_SCANNER_EXE: ${{ github.workspace }}/target/debug/essentia-analyser
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p 'test_package_essentia_worker_linux.py'
       - name: Test optional process-tree benchmark tooling
         shell: bash
         run: |

@@ -94,8 +94,8 @@ Evaluate static linking and private colocated dynamic library bundles
 separately, with exact dependency and licensing evidence. Do not bundle
 glibc by default or alter system libraries on a target machine.
 
-The scanner currently verifies the full native deployment manifest only
-on Windows. Before reviewed Linux analysis, design a Linux deployment
+Linux deployment packaging and verification is being implemented in
+[the GNU ELF deployment contract](linux-elf-deployment.md). Before reviewed Linux analysis, design a Linux deployment
 manifest/verification contract that identifies the worker and actual
 ELF library closure, not just filenames or an ldd report produced on the
 builder. Account for runtime resolution on the target and system ABI

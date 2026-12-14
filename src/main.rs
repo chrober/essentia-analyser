@@ -20,6 +20,8 @@ mod scan_cancel;
 mod diagnostic_inventory;
 mod song_embedding;
 mod essentia_worker;
+#[cfg(target_os = "linux")]
+mod linux_deployment;
 mod container_recovery;
 mod feature_lookup;
 mod parallel;
@@ -52,6 +54,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Verify a local Linux native ELF bundle and report its observed identity.
+    /// No model inference, music access or database writes.
+    #[cfg(target_os = "linux")]
+    VerifyLinuxDeployment {
+        #[arg(long)]
+        executable: PathBuf,
+    },
     /// Bounded read-only source guard benchmark; no admission or inference.
     ProbeSourceGuard {
         #[arg(long)]
@@ -399,6 +408,10 @@ fn analyze(
 
 fn main() -> Result<()> {
     match Cli::parse().action {
+        #[cfg(target_os = "linux")]
+        Action::VerifyLinuxDeployment { executable } => {
+            println!("{}", serde_json::to_string_pretty(&linux_deployment::verify(&executable)?)?);
+        }
         Action::ProbeSourceGuard { source_root, manifest, variant, priority } => {
             let priority_report=parallel::configure_scan_priority(priority.as_deref(), false, false)?;
             let report=source_guard_probe::run(&source_root,&manifest,variant)?;
