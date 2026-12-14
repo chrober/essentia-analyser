@@ -87,6 +87,8 @@ downstream ranking impact if any. Do not select an arbitrary tolerance or
 relax the current exact-evidence gate without explicit review. Work with
 isolated local cohort sidecars; do not mutate the historical library.
 
+The [14 December 2026 MP3 observation checkpoint](mp3-cross-platform-performance-baseline.md) records bounded Windows/ARM64 inference and ranking evidence and the performance handoff. This does not close gate C; the observed music mount on the Pi was CIFS/SMB, not verified NFS. Protocol examples above are not an observation of that installation.
+
 ### C. Explicit reviewed compatibility, both update directions
 
 Support alternating local updates without forcing a complete reanalysis.

@@ -213,6 +213,24 @@ pub struct ClassificationResult {
     pub scores: BTreeMap<String, f32>,
 }
 
+/// Host-side elapsed time, not an operator trace or CPU time.
+/// Only populated for explicitly requested standalone inference diagnostics.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ModelInferenceTiming {
+    pub calls: usize,
+    pub input_seconds: f64,
+    pub run_seconds: f64,
+    pub output_seconds: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InferenceProfile {
+    pub schema_version: u32,
+    pub encoder: ModelInferenceTiming,
+    pub heads: BTreeMap<String, ModelInferenceTiming>,
+    pub patch_aggregation_seconds: f64,
+}
+
 #[derive(Serialize)]
 pub struct FeatureReport {
     pub schema_version: u32,
@@ -224,6 +242,8 @@ pub struct FeatureReport {
     pub patches_analyzed: usize,
     pub threads: usize,
     pub timings: Timing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference_profile: Option<InferenceProfile>,
     pub classifications: BTreeMap<String, ClassificationResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder_diagnostics: Option<crate::essentia_worker::DecoderDiagnostics>,
@@ -233,6 +253,7 @@ pub struct FeatureEngine {
     encoder: Session,
     heads: Vec<(Profile, Session)>,
     embedding_enabled: bool,
+    profile_inference: bool,
     last_song_embedding: Option<crate::song_embedding::SongEmbedding>,
     load_secs: f64,
     counted_load: bool,
@@ -242,12 +263,33 @@ pub struct FeatureEngine {
 }
 
 fn classify(session: &mut Session, vector: &[f32], count: usize, kind: OutputType) -> Result<Vec<f32>> {
+    classify_profiled(session, vector, count, kind, None)
+}
+
+fn classify_profiled(
+    session: &mut Session, vector: &[f32], count: usize, kind: OutputType,
+    mut timing: Option<&mut ModelInferenceTiming>,
+) -> Result<Vec<f32>> {
+    let at = timing.is_some().then(Instant::now);
     let input = TensorRef::from_array_view(([1usize, 1280usize], vector))?;
+    if let (Some(t), Some(start)) = (timing.as_deref_mut(), at) {
+        t.input_seconds += start.elapsed().as_secs_f64();
+    }
+    let at = timing.is_some().then(Instant::now);
     let outputs = session.run(ort::inputs![input])?;
+    if let (Some(t), Some(start)) = (timing.as_deref_mut(), at) {
+        t.run_seconds += start.elapsed().as_secs_f64();
+    }
+    let at = timing.is_some().then(Instant::now);
     for output in outputs.values() {
         let (_, values) = output.try_extract_tensor::<f32>()?;
         if valid_head_scores(values, count, kind) {
-            return Ok(values.to_vec());
+            let scores = values.to_vec();
+            if let (Some(t), Some(start)) = (timing.as_deref_mut(), at) {
+                t.output_seconds += start.elapsed().as_secs_f64();
+                t.calls += 1;
+            }
+            return Ok(scores);
         }
     }
     bail!("Classifier did not output {count} valid {kind:?} scores")
@@ -302,13 +344,18 @@ impl FeatureEngine {
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
-            embedding_enabled: false, last_song_embedding: None,
+            embedding_enabled: false, profile_inference: false, last_song_embedding: None,
             preprocessing: backend.preprocessing() })
     }
 
     /// An opt-in f64 pooled 1280D song embedding. Legacy scans never enable it.
     pub fn request_song_embedding(&mut self) {
         self.embedding_enabled = true;
+    }
+
+    /// Opt in to bounded per-model timing, without changing the inference recipe.
+    pub fn request_inference_profile(&mut self) {
+        self.profile_inference = true;
     }
 
     pub fn take_song_embedding(&mut self) -> Option<crate::song_embedding::SongEmbedding> {
@@ -328,14 +375,27 @@ impl FeatureEngine {
             .map(|(profile, _)| vec![0.0; profile.labels.len()]).collect();
         let mut count=0usize;
         let mut inference_seconds=0.0;
+        let profile_on = self.profile_inference;
+        let mut encoder_timing = ModelInferenceTiming::default();
+        let mut head_timings = profile_on.then(|| vec![ModelInferenceTiming::default(); self.heads.len()]);
+        let mut patch_aggregation_seconds = 0.0;
         // The same inference and accumulation path for both protocols and
         // Rust preprocessing, preserving patch order and f64 summation.
         let encoder=&mut self.encoder;
         let heads=&mut self.heads;
         let mut infer = |patch:Vec<f32>| -> Result<()> {
             let at=Instant::now();
+            let phase_at = profile_on.then(Instant::now);
             let input = TensorRef::from_array_view(([1usize, 128usize, 96usize], patch.as_slice()))?;
+            if let Some(start) = phase_at {
+                encoder_timing.input_seconds += start.elapsed().as_secs_f64();
+            }
+            let phase_at = profile_on.then(Instant::now);
             let outputs = encoder.run(ort::inputs![input])?;
+            if let Some(start) = phase_at {
+                encoder_timing.run_seconds += start.elapsed().as_secs_f64();
+            }
+            let phase_at = profile_on.then(Instant::now);
             let mut vector = None;
             for output in outputs.values() {
                 let (_, tensor) = output.try_extract_tensor::<f32>()?;
@@ -345,13 +405,26 @@ impl FeatureEngine {
                 }
             }
             let vector = vector.context("EffNet did not output a 1280-dimensional embedding")?;
+            if let Some(start) = phase_at {
+                encoder_timing.output_seconds += start.elapsed().as_secs_f64();
+                encoder_timing.calls += 1;
+            }
             if let Some(ref mut embedding_sums) = embedding_sums {
+                let phase_at = profile_on.then(Instant::now);
                 crate::song_embedding::add_patch(embedding_sums, &vector)?;
+                if let Some(start) = phase_at {
+                    patch_aggregation_seconds += start.elapsed().as_secs_f64();
+                }
             }
             for (i, (profile, session)) in heads.iter_mut().enumerate() {
-                let scores = classify(session, &vector, profile.labels.len(), profile.descriptor.output_type)?;
+                let timing = head_timings.as_mut().map(|times| &mut times[i]);
+                let scores = classify_profiled(session, &vector, profile.labels.len(), profile.descriptor.output_type, timing)?;
+                let phase_at = profile_on.then(Instant::now);
                 for (sum, value) in sums[i].iter_mut().zip(scores) {
                     *sum += f64::from(value);
+                }
+                if let Some(start) = phase_at {
+                    patch_aggregation_seconds += start.elapsed().as_secs_f64();
                 }
             }
             count+=1;
@@ -384,6 +457,12 @@ impl FeatureEngine {
         };
         drop(infer);
         if count==0 { bail!("No complete EffNet patches"); }
+        let inference_profile = head_timings.map(|times| InferenceProfile {
+            schema_version: 1,
+            encoder: encoder_timing,
+            heads: self.heads.iter().map(|(profile, _)| profile.descriptor.id.clone()).zip(times).collect(),
+            patch_aggregation_seconds,
+        });
         let model_load_seconds = if self.counted_load { 0.0 } else { self.load_secs };
         self.counted_load = true;
         let mut classifications = BTreeMap::new();
@@ -428,7 +507,7 @@ impl FeatureEngine {
                 inference_seconds,
                 total_seconds: started.elapsed().as_secs_f64() + model_load_seconds,
             },
-            classifications, decoder_diagnostics,
+            inference_profile, classifications, decoder_diagnostics,
         })
     }
 }
@@ -2196,6 +2275,7 @@ mod tests {
         FeatureReport {
             schema_version: 3, preprocessing_version: PREPROCESSING,
             decoder_diagnostics: None,
+            inference_profile: None,
             aggregation: AGGREGATION, audio_path: "track.flac".to_owned(),
             audio_sha256: "c".repeat(64), sample_rate: 16000,
             patches_analyzed: 5, threads: 1,
@@ -2209,6 +2289,27 @@ mod tests {
                 ("genre".to_owned(), fake_result("genre", "genre", 87)),
             ]),
         }
+    }
+
+    #[test]
+    fn inference_profile_is_optional_and_serializes_per_model() {
+        let mut report = fake_report();
+        let off = serde_json::to_value(&report).unwrap();
+        assert!(off.get("inference_profile").is_none());
+        report.inference_profile = Some(InferenceProfile {
+            schema_version: 1,
+            encoder: ModelInferenceTiming { calls: 5, run_seconds: 1.0, ..Default::default() },
+            heads: BTreeMap::from([("genre".to_owned(), ModelInferenceTiming {
+                calls: 5, run_seconds: 0.1, ..Default::default()
+            })]),
+            patch_aggregation_seconds: 0.01,
+        });
+        let mut on = serde_json::to_value(&report).unwrap();
+        let profile = on.as_object_mut().unwrap().remove("inference_profile").unwrap();
+        assert_eq!(profile["schema_version"], 1);
+        assert_eq!(profile["encoder"]["calls"], 5);
+        assert_eq!(profile["heads"]["genre"]["calls"], 5);
+        assert_eq!(on, off);
     }
 
     fn test_profiles(report: &FeatureReport) -> Vec<Profile> {
