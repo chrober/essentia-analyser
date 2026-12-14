@@ -6,6 +6,11 @@ on:
       - '.github/workflows/arm64-scanner-qualification.yml'
       - 'docker/Dockerfile_arm64_qualification'
   workflow_dispatch:
+    inputs:
+      clean:
+        description: Bypass all caches for an independent clean qualification
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -19,25 +24,59 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Record actual native ARM runner and Noble image identity
+      - name: Check native ARM runner
+        run: test "$(uname -m)" = aarch64
+      - uses: docker/setup-buildx-action@v3
+      - name: Build or restore isolated Noble ARM64 toolchain
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile_arm64_qualification
+          platforms: linux/arm64
+          tags: essentia-arm64-qualification:local
+          load: true
+          pull: true
+          no-cache: ${{ inputs.clean == true }}
+          cache-from: ${{ inputs.clean != true && 'type=gha,scope=arm64-scanner-noble-toolchain-v1' || '' }}
+          cache-to: ${{ inputs.clean != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=arm64-scanner-noble-toolchain-v1,ignore-error=true' || '' }}
+      - name: Identify actual toolchain image and prepare cache directories
+        id: image
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = aarch64
-          git rev-parse HEAD
-          docker pull ubuntu:24.04
-          docker image inspect ubuntu:24.04 --format '{{.Id}} {{.Architecture}} {{json .RepoDigests}}'
-          test "$(docker image inspect ubuntu:24.04 --format '{{.Architecture}}')" = arm64
-      - name: Build isolated Noble ARM64 toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker build --pull=false -t essentia-arm64-qualification -f docker/Dockerfile_arm64_qualification .
+          test "$(docker image inspect essentia-arm64-qualification:local --format '{{.Architecture}}')" = arm64
+          image="$(docker image inspect essentia-arm64-qualification:local --format '{{.Id}}')"
+          echo "$image"
+          echo "id=${image#sha256:}" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/arm64-cargo/registry" "$RUNNER_TEMP/arm64-cargo/git" "$RUNNER_TEMP/arm64-build/target" "$RUNNER_TEMP/arm64-build/download-cache"
+      - name: Restore Cargo and ORT downloads
+        id: downloads
+        if: inputs.clean != true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/arm64-cargo/registry
+            ${{ runner.temp }}/arm64-cargo/git
+            ${{ runner.temp }}/arm64-build/download-cache
+          key: arm64-noble-downloads-v1-${{ steps.image.outputs.id }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+      - name: Restore compiled locked dependencies (not scanner binaries)
+        id: compiled
+        if: inputs.clean != true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/arm64-build/target
+          key: arm64-noble-deps-v1-${{ steps.image.outputs.id }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/**', 'build.rs') }}
       - name: Compile and execute locked scanner and native protocol tests
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -v "$PWD:/src:ro" essentia-arm64-qualification bash -ec '
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/arm64-cargo/registry:/opt/cargo/registry" \
+            -v "$RUNNER_TEMP/arm64-cargo/git:/opt/cargo/git" \
+            -v "$RUNNER_TEMP/arm64-build:/build" \
+            -e CARGO_INCREMENTAL=0 -e XDG_CACHE_HOME=/build/download-cache \
+            essentia-arm64-qualification:local bash -ec '
             set -euo pipefail
             test "$(uname -m)" = aarch64
             test "$(dpkg --print-architecture)" = arm64
@@ -56,6 +95,7 @@ jobs:
             mkdir -p /build/fixture
             g++-14 -std=c++17 -O2 -Wall -Wextra -o /build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
             export ESSENTIA_IPC_FIXTURE_EXE=/build/fixture/essentia-ipc-fixture
+            cargo clean -p essentia-analyser --target aarch64-unknown-linux-gnu
             cargo test --locked --target aarch64-unknown-linux-gnu
             cargo build --locked --release --target aarch64-unknown-linux-gnu
             exe="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/essentia-analyser"
@@ -70,7 +110,29 @@ jobs:
             "$exe" --help
             "$exe" scan-features --help
             "$exe" probe-source-guard --help
-            python3 -m unittest discover -s tests -p test_cross_platform_source_check.py
+            PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_cross_platform_source_check.py
+            cargo clean -p essentia-analyser --target aarch64-unknown-linux-gnu
           '
+      - name: Make cache paths readable and record size
+        if: always()
+        shell: bash
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/arm64-cargo" "$RUNNER_TEMP/arm64-build"
+          du -sh "$RUNNER_TEMP/arm64-cargo/"* "$RUNNER_TEMP/arm64-build/"* || true
+      - name: Save Cargo and ORT downloads after successful validation
+        if: success() && inputs.clean != true && steps.downloads.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/arm64-cargo/registry
+            ${{ runner.temp }}/arm64-cargo/git
+            ${{ runner.temp }}/arm64-build/download-cache
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+      - name: Save compiled locked dependencies after successful validation
+        if: success() && inputs.clean != true && steps.compiled.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/arm64-build/target
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
       # No artifact publication: this job uses the test-only IPC fixture,
       # not an original Essentia worker or a redistributable native bundle.
