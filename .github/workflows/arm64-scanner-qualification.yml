@@ -1,0 +1,68 @@
+name: ARM64 scanner qualification (no redistributed binaries)
+on:
+  # First qualify the isolated builder. Do not add a new per-push release pipeline.
+  pull_request:
+    paths:
+      - '.github/workflows/arm64-scanner-qualification.yml'
+      - 'docker/Dockerfile_arm64_qualification'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: arm64-qualification-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  scanner-bookworm-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record actual native ARM runner and Bookworm image identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          git rev-parse HEAD
+          docker pull debian:bookworm-slim
+          docker image inspect debian:bookworm-slim --format '{{.Id}} {{.Architecture}} {{json .RepoDigests}}'
+          test "$(docker image inspect debian:bookworm-slim --format '{{.Architecture}}')" = arm64
+      - name: Build isolated Bookworm ARM64 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull=false -t essentia-arm64-qualification -f docker/Dockerfile_arm64_qualification .
+      - name: Compile and execute locked scanner and native protocol tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src:ro" essentia-arm64-qualification bash -ec '
+            set -euo pipefail
+            test "$(uname -m)" = aarch64
+            test "$(dpkg --print-architecture)" = arm64
+            rustc -Vv
+            cargo -V
+            gcc --version
+            getconf GNU_LIBC_VERSION
+            dpkg-query -W
+            mkdir -p /build/fixture
+            c++ -std=c++17 -O2 -Wall -Wextra -o /build/fixture/essentia-ipc-fixture native/protocol_fixture.cpp
+            export ESSENTIA_IPC_FIXTURE_EXE=/build/fixture/essentia-ipc-fixture
+            cargo test --locked
+            cargo build --locked --release --target aarch64-unknown-linux-gnu
+            exe="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/essentia-analyser"
+            file "$exe"
+            readelf -h "$exe"
+            readelf -d "$exe"
+            readelf --version-info "$exe"
+            sha256sum "$exe"
+            ldd "$exe" | tee /build/scanner-ldd.txt
+            ! grep -F "not found" /build/scanner-ldd.txt
+            "$exe" --help
+            "$exe" scan-features --help
+            "$exe" probe-source-guard --help
+            python3 -m unittest discover -s tests -p test_cross_platform_source_check.py
+          '
+      # No artifact publication: this job uses the test-only IPC fixture,
+      # not an original Essentia worker or a redistributable native bundle.
