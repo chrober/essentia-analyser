@@ -346,3 +346,52 @@ policy-format change, new persistent hash cache, or authorization of
 additional feature reuse is introduced. As with other executable changes,
 an existing policy pinned to a different scanner binary cannot authorize
 this new binary without separately verified target evidence.
+
+## Admission performance measurements
+
+A scan with an explicit admission policy includes
+`semantic_admission.performance` in its JSON summary. The instrumentation
+is enabled automatically for that policy path, including read-only previews
+and scans with one or several analysis workers. It does not initialize
+inference, change admission conditions, or change verification concurrency.
+
+| Field | Measurement |
+| --- | --- |
+| `initial_validation_seconds` | Scan initialization through the first read-only profile/database gate, including model/profile and policy verification. |
+| `source_selection_seconds` | Track selection, including filesystem discovery or manifest validation as appropriate. |
+| `setup_and_maintenance_seconds` | Database setup, additional writable-run gate/history where applicable, and optional catalogue reconciliation/cleanup. |
+| `path_resolution_seconds` | Cumulative initial per-track source mapping/path validation. |
+| `source_stat_seconds` | Cumulative per-track file-stat calls, including unavailable sources. |
+| `admission_path_validation_seconds` | Cumulative additional admission-path safety validation. |
+| `evaluated_tracks` | Completed direct per-track admission evaluations, including NotApplicable and withheld outcomes. |
+| `stored_evidence_seconds` | Cumulative evaluation duration minus source-verification callbacks; includes SQLite, feature/JSON checks, and policy matching, not pure SQLite query time. |
+| `source_verification_seconds` | Cumulative full source-verification callback time. |
+| `source_read_seconds` | Time inside file reads (including EOF reads). |
+| `source_sha256_seconds` | Time updating the SHA-256 digest and finalizing/formatting it. |
+| `source_guard_overhead_seconds` | Remaining source-verification time, including open, path/stat stability checks, comparison and instrumentation overhead. |
+| `source_hash_checks` | Number of completed full-file hash checks, including failed hash comparisons and repeat reads for distinct applicable policies. |
+| `source_bytes_read` | Sum of actual bytes returned by file reads within those completed full-file checks. |
+
+Read time, SHA-256 time and guard overhead partition source-verification time
+(up to timer precision). Do not add them again to the source-verification
+total. Durations are elapsed coordinator time, not exclusive CPU time.
+During productive parallel analysis they may overlap the work of analysis
+workers. The metrics do not account for every scan phase or guarantee that
+their sums equal total elapsed scan time. Fatal errors continue to use
+existing error handling rather than yielding successful scan summaries.
+
+Logical read bytes are not measured network traffic or physical storage
+bytes: the operating system may cache reads. Hash-read details cover direct
+admission verification, not separate relocation pre-hashing, model/executable
+checks or inference reads. Relocation and cleanup are included only in the
+setup/maintenance duration, and their existing reports are unchanged.
+`source_hash_checks` is not a unique track count for multi-policy bundles.
+Ordinary analysis source guards do not use per-read timing.
+
+Use a bounded, reproducible representative cohort and a fixed database
+snapshot to characterize the bottleneck before selecting a concurrency
+strategy. Compare logical bytes per verification second, read/CPU/guard
+fractions and whole-scan throughput. Record storage/cache conditions and
+process priority for comparisons. Do not equate read time with physical
+NAS latency or use these measurements to waive content checks. This change
+does not authorize a new target binary or introduce a persistent proof cache.

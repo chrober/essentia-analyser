@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, Metadata},
     io::Read,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +60,39 @@ pub(crate) struct SourceEvidence {
     before_sha256: String,
 }
 
+/// Actual logical bytes read, not physical storage or network traffic.
+#[derive(Debug, Default)]
+pub(crate) struct SourceReadMetrics {
+    pub bytes_read: u64,
+    pub read_seconds: f64,
+    pub sha256_seconds: f64,
+}
+
+fn measured<T>(seconds: Option<&mut f64>, f: impl FnOnce() -> T) -> T {
+    if let Some(seconds) = seconds {
+        let started = Instant::now();
+        let result = f();
+        *seconds += started.elapsed().as_secs_f64();
+        result
+    } else {
+        f()
+    }
+}
+
 impl SourceEvidence {
     pub(crate) fn begin(path: &Path, expected: Option<(i64, i64)>) -> Result<Self> {
+        Self::begin_inner(path, expected, None)
+    }
+
+    pub(crate) fn begin_measured(
+        path: &Path, expected: Option<(i64, i64)>, metrics: &mut SourceReadMetrics,
+    ) -> Result<Self> {
+        Self::begin_inner(path, expected, Some(metrics))
+    }
+
+    fn begin_inner(
+        path: &Path, expected: Option<(i64, i64)>, mut metrics: Option<&mut SourceReadMetrics>,
+    ) -> Result<Self> {
         let mut file = File::open(path)
             .with_context(|| format!("Cannot open original audio source {}", path.display()))?;
         let before = FileStamp::read(&file.metadata()?)?;
@@ -71,9 +102,12 @@ impl SourceEvidence {
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         loop {
-            let n = file.read(&mut buf).context("Cannot hash original audio before decode")?;
+            let n = measured(metrics.as_deref_mut().map(|m| &mut m.read_seconds),
+                || file.read(&mut buf)).context("Cannot hash original audio before decode")?;
             if n == 0 { break; }
-            hasher.update(&buf[..n]);
+            if let Some(m) = metrics.as_deref_mut() { m.bytes_read += n as u64; }
+            measured(metrics.as_deref_mut().map(|m| &mut m.sha256_seconds),
+                || hasher.update(&buf[..n]));
         }
         // This also protects the pre-read itself against ordinary edits or
         // path replacement while the initial hash is being calculated.
@@ -85,7 +119,8 @@ impl SourceEvidence {
         }
         Ok(Self {
             path: path.to_owned(), canonical, stamp: before,
-            before_sha256: format!("{:x}", hasher.finalize()),
+            before_sha256: measured(metrics.as_deref_mut().map(|m| &mut m.sha256_seconds),
+                || format!("{:x}", hasher.finalize())),
         })
     }
 
@@ -141,6 +176,24 @@ mod tests {
         let meta = fs::metadata(path).unwrap();
         (meta.len() as i64, meta.modified().unwrap()
             .duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64)
+    }
+
+    #[test]
+    fn measured_source_guard_counts_actual_bytes_and_preserves_identity() {
+        let path = fixture("measured");
+        let bytes = vec![b'x'; 2 * 64 * 1024 + 19];
+        fs::write(&path, &bytes).unwrap();
+        let state = file_state(&path);
+        let mut metrics = SourceReadMetrics::default();
+        let proof = SourceEvidence::begin_measured(&path, Some(state), &mut metrics).unwrap();
+        let ordinary = SourceEvidence::begin(&path, Some(state)).unwrap();
+        assert_eq!(metrics.bytes_read, bytes.len() as u64);
+        assert!(metrics.read_seconds.is_finite() && metrics.read_seconds >= 0.0);
+        assert!(metrics.sha256_seconds.is_finite() && metrics.sha256_seconds >= 0.0);
+        assert_eq!(proof.sha256(), ordinary.sha256());
+        assert_eq!(proof.sha256(), format!("{:x}", Sha256::digest(&bytes)));
+        proof.verify_still_current(Some(state)).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
