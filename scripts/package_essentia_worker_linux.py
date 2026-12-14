@@ -276,6 +276,26 @@ def loader_list(directory, m):
                 "--list", directory / m["worker_executable"]])
 
 
+def loader_object_lines(text, arch):
+    """Exclude at most one kernel pseudo-object, never a named dependency.
+
+    Bookworm's ARM64 explicit loader can print its vDSO as an address-only
+    line. Preserve the full regular dependency/host closure checks below.
+    """
+    vdso_seen = False
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        named = re.fullmatch(r"linux-vdso\.so\.1\s+\(0x[0-9a-fA-F]+\)", line)
+        anonymous = arch == "aarch64" and re.fullmatch(r"\(0x[0-9a-fA-F]+\)", line)
+        if named or anonymous:
+            require(not vdso_seen, "Duplicate loader pseudo-object")
+            vdso_seen = True
+            continue
+        yield line
+
+
 def verify_loader(directory):
     """Report actual target loader closure; not a runtime dlopen attestation."""
     directory = directory.resolve(strict=True)
@@ -284,12 +304,7 @@ def verify_loader(directory):
     loader = Path(m["interpreter"])
     expected = set(m["files"]) - {m["worker_executable"]}
     bundled, host = set(), {}
-    for line in loader_list(directory, m).splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if re.fullmatch(r"linux-vdso\.so\.1\s+\(0x[0-9a-fA-F]+\)", line):
-            continue
+    for line in loader_object_lines(loader_list(directory, m), arch):
         match = re.fullmatch(r"(\S+)\s+=>\s+(.+)\s+\(0x[0-9a-fA-F]+\)", line)
         if match:
             name, path = match.groups()
