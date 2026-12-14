@@ -95,6 +95,28 @@ and a private manifest-bound package for all new parity work. Deleting a
 manifest changes the profile identity and does not authorize reuse of
 packaged results.
 
+## Loader trace formatting on ARM64
+
+The first private combined ARM64 deployment build (run 49294278441)
+successfully rebuilt the Bookworm worker and found its original audio
+dependencies, but explicit glibc loader verification rejected an
+address-only line, `(0x0000ff4a283a0000)`. Direct ldd had reported a
+named linux-vdso.so.1. The trace parser now accepts at most one kernel
+pseudo-object: either the named vDSO, or on aarch64 only an address-only
+hexadecimal record. This is a narrow presentation normalization,
+consistent with the vDSO-like object output in glibc rtld.c; it does not
+exempt any declared file-backed dependency. Duplicate pseudo-objects,
+unknown named objects, unresolved paths, missing entries and malformed
+addresses still fail. The pseudo-object is not included in the hash;
+the manifest and all resolved file-backed libraries remain bound.
+
+The Bookworm ARM64 native ELF fixture is now a distinct CI gate; Noble
+ARM64 also packages the C++ IPC fixture and compares Python and Rust
+loader identities on actual ELF dependencies. Synthetic malformed and
+missing dependency controls remain required on x86_64 as well. This
+corrects a trace-format assumption, not the underlying ABI or analysis
+recipe. piCorePlayer execution remains a separate validation gate.
+
 ## Limits and next gates
 
 - DT_NEEDED/startup loader closure only; this does not prove arbitrary
