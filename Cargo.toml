@@ -7,6 +7,11 @@ repository = "https://github.com/chrober/essentia-analyser"
 description = "Offline Essentia C++ and ONNX audio feature analyser for the Lyrion community"
 publish = false
 
+[features]
+# Research commands are absent in ordinary builds. XNNPACK is explicit.
+research-x1 = []
+research-x1-xnnpack = ["research-x1", "ort/xnnpack"]
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }

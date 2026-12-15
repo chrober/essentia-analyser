@@ -10,6 +10,8 @@ mod library_maintenance;
 mod missing_cleanup;
 mod track_reconciliation;
 mod features;
+#[cfg(feature = "research-x1")]
+mod research_x1;
 mod scan_history;
 mod profile_identity;
 mod semantic_admission;
@@ -55,6 +57,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Isolated, database-free persistent-session research. Not a production scan.
+    #[cfg(feature = "research-x1")]
+    ResearchX1(research_x1::Args),
     /// Inspect or exercise the explicit CPU reserve without models, music or a database.
     ProbeCpuBudget {
         #[arg(long)]
@@ -421,6 +426,8 @@ fn analyze(
 
 fn main() -> Result<()> {
     match Cli::parse().action {
+        #[cfg(feature = "research-x1")]
+        Action::ResearchX1(args) => research_x1::run(args)?,
         Action::ProbeCpuBudget { workers, threads, dry_run } => {
             let report=cpu_budget::configure(&workers,threads,dry_run)?
                 .context("CPU budget probe requires --workers auto-N")?;

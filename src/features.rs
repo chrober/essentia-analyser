@@ -316,22 +316,30 @@ impl FeatureEngine {
     pub fn with_backend(
         profiles: Vec<Profile>, threads: usize, backend: &BackendChoice,
     ) -> Result<Self> {
+        Self::with_session_factory(profiles, threads, backend, |env, path, _index| {
+            Ok(Session::builder(env)?
+                .with_intra_threads(threads)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .commit_from_file(path)?)
+        })
+    }
+
+    // Only the session builder varies; all patch, decoder, score and aggregation
+    // code is shared with the existing ordinary scan. No EP choice in normal CLI.
+    pub(crate) fn with_session_factory<F>(
+        profiles: Vec<Profile>, threads: usize, backend: &BackendChoice, mut create: F,
+    ) -> Result<Self>
+    where F: FnMut(&ort::environment::Environment, &Path, usize) -> Result<Session> {
         if profiles.is_empty() || threads == 0 {
             bail!("At least one model and one inference thread required");
         }
         crate::cpu_budget::verify_self()?;
         let started = Instant::now();
         let env = feature_environment()?;
-        let encoder = Session::builder(env)?
-            .with_intra_threads(threads)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .commit_from_file(&profiles[0].encoder_path)?;
+        let encoder = create(env, &profiles[0].encoder_path, 0)?;
         let mut heads = Vec::new();
-        for profile in profiles {
-            let session = Session::builder(env)?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .commit_from_file(&profile.head_path)?;
+        for (index, profile) in profiles.into_iter().enumerate() {
+            let session = create(env, &profile.head_path, index + 1)?;
             heads.push((profile, session));
         }
         crate::cpu_budget::verify_self()?;
@@ -351,6 +359,16 @@ impl FeatureEngine {
     /// An opt-in f64 pooled 1280D song embedding. Legacy scans never enable it.
     pub fn request_song_embedding(&mut self) {
         self.embedding_enabled = true;
+    }
+
+    #[cfg(feature = "research-x1")]
+    pub(crate) fn finish_operator_profiles(&mut self) -> Result<BTreeMap<String, String>> {
+        let mut paths = BTreeMap::new();
+        paths.insert("encoder".into(), self.encoder.end_profiling()?);
+        for (profile, session) in &mut self.heads {
+            paths.insert(format!("head:{}", profile.descriptor.id), session.end_profiling()?);
+        }
+        Ok(paths)
     }
 
     /// Opt in to bounded per-model timing, without changing the inference recipe.
