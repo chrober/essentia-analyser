@@ -78,7 +78,7 @@ fn session(env: &ort::environment::Environment, path: &Path, provider: Provider,
             { bail!("XNNPACK not compiled"); }
         }
     };
-    let builder = if let Some(dir) = trace {
+    let mut builder = if let Some(dir) = trace {
         builder.with_profiling(dir.join(format!("model-{index:02}")))
             .map_err(|e| anyhow::anyhow!("{e}"))?
     } else { builder };
