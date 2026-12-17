@@ -2371,6 +2371,23 @@ mod tests {
         }).collect()
     }
 
+    #[cfg(all(feature = "xnnpack", target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn public_sdk_candidate_sessions_execute_synthetic_conv() {
+        let Some(model) = std::env::var_os("ESSENTIA_SYNTHETIC_CONV_MODEL") else {
+            return; // Normal developer tests do not require ONNX fixtures.
+        };
+        let env = feature_environment().unwrap();
+        let data = [1f32,2.,3.,4.,5.,6.,7.,8.,9.];
+        for provider in [Provider::Cpu, Provider::Xnnpack] {
+            let mut session = provider.session(env, Path::new(&model), 1).unwrap();
+            let input = TensorRef::from_array_view(([1usize,1,3,3],data.as_slice())).unwrap();
+            let outputs = session.run(ort::inputs![input]).unwrap();
+            let (_, values) = outputs.values().next().unwrap().try_extract_tensor::<f32>().unwrap();
+            assert_eq!(values, &[6.,8.,12.,14.]);
+        }
+    }
+
     #[test]
     fn candidate_provider_keys_are_distinct_and_cannot_mix_with_cpu_tracks() {
         let report = fake_report();
