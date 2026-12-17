@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::{Args as ClapArgs, ValueEnum};
 use ort::session::Session;
 use serde::Serialize;
-use std::{collections::{BTreeMap, HashSet}, fs, path::{Component, Path, PathBuf}, time::Instant};
+use std::{collections::{BTreeMap, HashSet}, fs, path::{Component, Path, PathBuf}, sync::atomic::{AtomicUsize, Ordering}, time::Instant};
 
 #[derive(Clone, Copy, Debug, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +23,15 @@ pub struct Args {
     essentia_worker: PathBuf,
     #[arg(long, value_enum)]
     provider: Provider,
+    /// Number of independent analysis engines (research only).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+    workers: u32,
+    /// ORT intra-op threads per model session. Keep at one for XNNPACK.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+    ort_threads: u32,
+    /// XNNPACK intra-op threads per session; defaults to one for XNNPACK.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
+    xnnpack_threads: Option<u32>,
     /// Separate small operator traces; never used for timed full-track runs.
     #[arg(long, requires = "max_patches")]
     trace_dir: Option<PathBuf>,
@@ -37,6 +46,39 @@ fn validate_provider(provider: Provider) -> Result<()> {
         bail!("XNNPACK requested but research-x1-xnnpack was not compiled");
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settings {
+    workers: usize,
+    ort_threads: usize,
+    xnnpack_threads: Option<usize>,
+}
+
+fn settings(provider: Provider, workers: u32, ort_threads: u32,
+            xnnpack_threads: Option<u32>, trace: bool,
+            track_count: usize, available: usize) -> Result<Settings> {
+    ensure!((1..=4).contains(&workers) && (1..=4).contains(&ort_threads),
+        "Research workers and ORT threads must be between 1 and 4");
+    let xnn = match provider {
+        Provider::Cpu => {
+            ensure!(xnnpack_threads.is_none(), "XNNPACK threads require --provider xnnpack");
+            None
+        }
+        Provider::Xnnpack => {
+            ensure!(ort_threads == 1, "XNNPACK research requires --ort-threads 1");
+            let n = xnnpack_threads.unwrap_or(1);
+            ensure!((1..=4).contains(&n), "XNNPACK threads must be between 1 and 4");
+            Some(n as usize)
+        }
+    };
+    let workers = workers as usize;
+    let ort_threads = ort_threads as usize;
+    ensure!(workers <= track_count, "Workers must not exceed the number of tracks");
+    ensure!(workers * xnn.unwrap_or(ort_threads) <= available.min(4),
+        "Research inference budget exceeds available logical CPUs (maximum four)");
+    ensure!(!trace || workers == 1, "Operator traces require one worker");
+    Ok(Settings { workers, ort_threads, xnnpack_threads: xnn })
 }
 
 fn read_tracks(root: &Path, manifest: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -61,9 +103,9 @@ fn read_tracks(root: &Path, manifest: &Path) -> Result<Vec<(String, PathBuf)>> {
 }
 
 fn session(env: &ort::environment::Environment, path: &Path, provider: Provider,
-           trace: Option<&Path>, index: usize) -> Result<Session> {
+           settings: Settings, trace: Option<&Path>, index: usize) -> Result<Session> {
     let builder = Session::builder(env)?
-        .with_intra_threads(1).map_err(|e| anyhow::anyhow!("{e}"))?
+        .with_intra_threads(settings.ort_threads).map_err(|e| anyhow::anyhow!("{e}"))?
         .with_intra_op_spinning(false).map_err(|e| anyhow::anyhow!("{e}"))?;
     let builder = match provider {
         Provider::Cpu => builder,
@@ -71,7 +113,9 @@ fn session(env: &ort::environment::Environment, path: &Path, provider: Provider,
             #[cfg(feature = "research-x1-xnnpack")]
             {
                 builder.with_execution_providers([ort::ep::XNNPACK::default()
-                    .with_intra_op_num_threads(std::num::NonZeroUsize::new(1).unwrap())
+                    .with_intra_op_num_threads(std::num::NonZeroUsize::new(
+                        settings.xnnpack_threads.context("Missing XNNPACK thread setting")?
+                    ).context("Zero XNNPACK thread setting")?)
                     .build().error_on_failure()]).map_err(|e| anyhow::anyhow!("{e}"))?
             }
             #[cfg(not(feature = "research-x1-xnnpack"))]
@@ -107,37 +151,32 @@ fn summarize_trace(path: &Path, dir: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"path":path,"node_events":counts,"kernel_microseconds":micros,"operators":operators}))
 }
 
-pub fn run(args: Args) -> Result<()> {
-    validate_provider(args.provider)?;
-    let root = args.source_root.canonicalize()?;
-    let tracks = read_tracks(&root, &args.tracks_file)?;
-    let trace = if let Some(dir) = &args.trace_dir {
-        ensure!(tracks.len() == 1 && args.max_patches.is_some(), "Trace requires one track and a patch cap");
-        let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
-        ensure!(!parent.starts_with(&root), "Trace directory must be outside music root");
-        let fresh = parent.join(dir.file_name().context("Invalid trace directory")?);
-        fs::create_dir(&fresh)?;
-        Some(fresh.canonicalize()?)
-    } else { None };
-    let mut priority = crate::parallel::configure_scan_priority(args.priority.as_deref(), false, false)?;
-    let started = Instant::now();
+type WorkerResult = (Vec<(usize, serde_json::Value)>, BTreeMap<String, serde_json::Value>);
+
+/// One engine per worker, created and used on that worker's thread. The first
+/// task is reserved for each worker; later tasks are claimed once from the
+/// shared counter. Results are restored to manifest order by the caller.
+fn run_worker(args: &Args, config: Settings, tracks: &[(String, PathBuf)],
+              first: usize, next: &AtomicUsize, trace: Option<&Path>) -> Result<WorkerResult> {
     let backend = crate::essentia_worker::BackendChoice::from_cli(
         "essentia", Some(&args.essentia_worker), 900)?
         .with_decoder_policy(Some("accept"))?.with_pcm_streaming(true)?;
     let mut profiles = crate::features::load_profiles(&args.models_dir, Some(&args.registry), "genre,moodtheme")?;
     crate::features::retarget_profiles(&mut profiles, &backend)?;
-    let mut engine = crate::features::FeatureEngine::with_session_factory(profiles, 1, &backend,
-        |env, path, index| session(env, path, args.provider, trace.as_deref(), index))?;
+    let mut engine = crate::features::FeatureEngine::with_session_factory(profiles, config.ort_threads, &backend,
+        |env, path, index| session(env, path, args.provider, config, trace, index))?;
     let mut reports = Vec::new();
-    for (key, path) in tracks {
-        let (report, proof) = crate::source_guard::analyse_checked(&path, None,
-            || engine.analyze(&path, args.max_patches.map(|n| n as usize)),
+    let mut index = first;
+    while let Some((key, path)) = tracks.get(index) {
+        let (report, proof) = crate::source_guard::analyse_checked(path, None,
+            || engine.analyze(path, args.max_patches.map(|n| n as usize)),
             |r| r.audio_sha256.clone())?;
         proof.verify_still_current(None)?;
-        reports.push(serde_json::json!({"track":key,"report":report}));
+        reports.push((index, serde_json::json!({"track":key,"report":report})));
+        index = next.fetch_add(1, Ordering::Relaxed);
     }
     let mut traces = BTreeMap::new();
-    if let Some(dir) = &trace {
+    if let Some(dir) = trace {
         for (name, path) in engine.finish_operator_profiles()? {
             let evidence = summarize_trace(Path::new(&path), dir)?;
             if args.provider == Provider::Cpu {
@@ -148,11 +187,65 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     drop(engine);
+    Ok((reports, traces))
+}
+
+pub fn run(args: Args) -> Result<()> {
+    validate_provider(args.provider)?;
+    let root = args.source_root.canonicalize()?;
+    let tracks = read_tracks(&root, &args.tracks_file)?;
+    let config = settings(args.provider, args.workers, args.ort_threads,
+        args.xnnpack_threads, args.trace_dir.is_some(), tracks.len(),
+        crate::parallel::available_worker_capacity())?;
+    let trace = if let Some(dir) = &args.trace_dir {
+        ensure!(tracks.len() == 1 && args.max_patches.is_some(), "Trace requires one track and a patch cap");
+        let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+        ensure!(!parent.starts_with(&root), "Trace directory must be outside music root");
+        let fresh = parent.join(dir.file_name().context("Invalid trace directory")?);
+        fs::create_dir(&fresh)?;
+        Some(fresh.canonicalize()?)
+    } else { None };
+    let mut priority = crate::parallel::configure_scan_priority(args.priority.as_deref(), false, false)?;
+    let started = Instant::now();
+    let next = AtomicUsize::new(config.workers);
+    let groups = if config.workers == 1 {
+        vec![run_worker(&args, config, &tracks, 0, &next, trace.as_deref())?]
+    } else {
+        std::thread::scope(|scope| -> Result<Vec<WorkerResult>> {
+            let mut handles = Vec::with_capacity(config.workers);
+            for first in 0..config.workers {
+                let (args, tracks, next) = (&args, &tracks, &next);
+                handles.push(scope.spawn(move || run_worker(args, config, tracks, first, next, None)));
+            }
+            // Join all workers before returning even on a failed analysis.
+            let results: Vec<_> = handles.into_iter().map(|handle|
+                handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Research worker panicked")))
+            ).collect();
+            results.into_iter().collect()
+        })?
+    };
+    let mut indexed = Vec::with_capacity(tracks.len());
+    let mut traces = BTreeMap::new();
+    let mut worker_tracks = Vec::with_capacity(config.workers);
+    for (reports, worker_traces) in groups {
+        worker_tracks.push(reports.iter().map(|(index, _)| *index).collect::<Vec<_>>());
+        indexed.extend(reports);
+        traces.extend(worker_traces);
+    }
+    indexed.sort_by_key(|(index, _)| *index);
+    ensure!(indexed.len() == tracks.len() &&
+        indexed.iter().enumerate().all(|(expected, (index, _))| expected == *index),
+        "Research worker results lost or duplicated tracks");
+    let reports: Vec<_> = indexed.into_iter().map(|(_, report)| report).collect();
+    let legacy = config.workers == 1 && config.ort_threads == 1 &&
+        config.xnnpack_threads.unwrap_or(1) == 1;
     priority.collect_native_workers();
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "schema":"essentia-x1-research-v1","provider":args.provider,"ort_build_info":ort::info(),
-        "xnnpack_compiled":cfg!(feature="research-x1-xnnpack"),"workers":1,"ort_threads":1,
-        "xnnpack_threads":if args.provider==Provider::Xnnpack {Some(1)} else {None},
+        "schema":if legacy {"essentia-x1-research-v1"} else {"essentia-x2-x3-research-v2"},
+        "provider":args.provider,"ort_build_info":ort::info(),
+        "xnnpack_compiled":cfg!(feature="research-x1-xnnpack"),"workers":config.workers,
+        "ort_threads":config.ort_threads,"xnnpack_threads":config.xnnpack_threads,
+        "worker_track_indices":worker_tracks,
         "ort_intra_op_spinning":false,"priority":priority,"trace_enabled":trace.is_some(),
         "max_patches":args.max_patches,"reports":reports,"operator_traces":traces,
         "elapsed_seconds":started.elapsed().as_secs_f64(),"database_accessed":false,"admission_performed":false
@@ -182,6 +275,32 @@ mod tests {
     fn cpu_only_cannot_silently_accept_xnnpack() {
         assert!(validate_provider(Provider::Cpu).is_ok());
         assert_eq!(validate_provider(Provider::Xnnpack).is_ok(), cfg!(feature="research-x1-xnnpack"));
+    }
+    #[test]
+    fn bounded_parallel_settings() {
+        let cpu = Provider::Cpu;
+        let xnn = Provider::Xnnpack;
+        assert_eq!(settings(cpu, 1, 1, None, false, 4, 4).unwrap(),
+            Settings { workers: 1, ort_threads: 1, xnnpack_threads: None });
+        assert_eq!(settings(xnn, 1, 1, None, false, 4, 4).unwrap().xnnpack_threads, Some(1));
+        for n in 1..=4 {
+            assert!(settings(cpu, 1, n, None, false, 4, 4).is_ok());
+            assert!(settings(xnn, 1, 1, Some(n), false, 4, 4).is_ok());
+            assert!(settings(cpu, n, 1, None, false, 4, 4).is_ok());
+            assert!(settings(xnn, n, 1, Some(1), false, 4, 4).is_ok());
+        }
+        assert!(settings(xnn, 2, 1, Some(2), false, 4, 4).is_ok());
+        assert!(settings(cpu, 2, 2, None, false, 4, 4).is_ok());
+        assert!(settings(cpu, 2, 3, None, false, 4, 4).is_err());
+        assert!(settings(xnn, 3, 1, Some(2), false, 4, 4).is_err());
+        assert!(settings(xnn, 1, 2, Some(1), false, 4, 4).is_err());
+        assert!(settings(cpu, 1, 1, Some(1), false, 4, 4).is_err());
+        assert!(settings(cpu, 0, 1, None, false, 4, 4).is_err());
+        assert!(settings(xnn, 1, 1, Some(0), false, 4, 4).is_err());
+        assert!(settings(cpu, 1, 5, None, false, 4, 8).is_err());
+        assert!(settings(cpu, 4, 1, None, false, 3, 4).is_err());
+        assert!(settings(cpu, 4, 1, None, false, 4, 2).is_err());
+        assert!(settings(cpu, 2, 1, None, true, 4, 4).is_err());
     }
     #[test]
     fn trace_keeps_provider_and_operator_separate() {
