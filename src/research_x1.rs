@@ -32,6 +32,9 @@ pub struct Args {
     /// XNNPACK intra-op threads per session; defaults to one for XNNPACK.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4))]
     xnnpack_threads: Option<u32>,
+    /// B1 research only: encoder batch 1, 4 or 8, heads stay at batch one.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
+    encoder_batch: Option<u32>,
     /// Separate small operator traces; never used for timed full-track runs.
     #[arg(long, requires = "max_patches")]
     trace_dir: Option<PathBuf>,
@@ -79,6 +82,16 @@ fn settings(provider: Provider, workers: u32, ort_threads: u32,
         "Research inference budget exceeds available logical CPUs (maximum four)");
     ensure!(!trace || workers == 1, "Operator traces require one worker");
     Ok(Settings { workers, ort_threads, xnnpack_threads: xnn })
+}
+
+fn validate_encoder_batch(size: Option<u32>, config: Settings, provider: Provider) -> Result<()> {
+    if let Some(size) = size {
+        ensure!(matches!(size, 1 | 4 | 8), "Encoder batch must be 1, 4 or 8");
+        ensure!(provider == Provider::Xnnpack && config.ort_threads == 1 &&
+            config.xnnpack_threads == Some(1) && config.workers <= 2,
+            "B1 requires XNNPACK, one thread per session, one or two workers");
+    }
+    Ok(())
 }
 
 fn read_tracks(root: &Path, manifest: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -165,6 +178,9 @@ fn run_worker(args: &Args, config: Settings, tracks: &[(String, PathBuf)],
     crate::features::retarget_profiles(&mut profiles, &backend)?;
     let mut engine = crate::features::FeatureEngine::with_session_factory(profiles, config.ort_threads, &backend,
         |env, path, index| session(env, path, args.provider, config, trace, index))?;
+    if let Some(size) = args.encoder_batch {
+        engine.request_encoder_batch(size as usize)?;
+    }
     let mut reports = Vec::new();
     let mut index = first;
     while let Some((key, path)) = tracks.get(index) {
@@ -172,6 +188,12 @@ fn run_worker(args: &Args, config: Settings, tracks: &[(String, PathBuf)],
             || engine.analyze(path, args.max_patches.map(|n| n as usize)),
             |r| r.audio_sha256.clone())?;
         proof.verify_still_current(None)?;
+        if let Some(size) = args.encoder_batch {
+            let profile = report.inference_profile.as_ref().context("Missing B1 inference profile")?;
+            ensure!(profile.encoder.calls == report.patches_analyzed.div_ceil(size as usize)
+                && profile.heads.len() == 2 && profile.heads.values().all(|h| h.calls == report.patches_analyzed),
+                "Encoder/head call count does not match real patch count");
+        }
         reports.push((index, serde_json::json!({"track":key,"report":report})));
         index = next.fetch_add(1, Ordering::Relaxed);
     }
@@ -197,6 +219,7 @@ pub fn run(args: Args) -> Result<()> {
     let config = settings(args.provider, args.workers, args.ort_threads,
         args.xnnpack_threads, args.trace_dir.is_some(), tracks.len(),
         crate::parallel::available_worker_capacity())?;
+    validate_encoder_batch(args.encoder_batch, config, args.provider)?;
     let trace = if let Some(dir) = &args.trace_dir {
         ensure!(tracks.len() == 1 && args.max_patches.is_some(), "Trace requires one track and a patch cap");
         let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
@@ -241,7 +264,8 @@ pub fn run(args: Args) -> Result<()> {
         config.xnnpack_threads.unwrap_or(1) == 1;
     priority.collect_native_workers();
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
-        "schema":if legacy {"essentia-x1-research-v1"} else {"essentia-x2-x3-research-v2"},
+        "schema":if args.encoder_batch.is_some() {"essentia-b1-research-v1"} else if legacy {"essentia-x1-research-v1"} else {"essentia-x2-x3-research-v2"},
+        "encoder_batch":args.encoder_batch.unwrap_or(1),
         "provider":args.provider,"ort_build_info":ort::info(),
         "xnnpack_compiled":cfg!(feature="research-x1-xnnpack"),"workers":config.workers,
         "ort_threads":config.ort_threads,"xnnpack_threads":config.xnnpack_threads,
@@ -301,6 +325,21 @@ mod tests {
         assert!(settings(cpu, 4, 1, None, false, 3, 4).is_err());
         assert!(settings(cpu, 4, 1, None, false, 4, 2).is_err());
         assert!(settings(cpu, 2, 1, None, true, 4, 4).is_err());
+    }
+    #[test]
+    fn bounded_b1_settings() {
+        let config = Settings { workers: 1, ort_threads: 1, xnnpack_threads: Some(1) };
+        for size in [1,4,8] {
+            assert!(validate_encoder_batch(Some(size), config, Provider::Xnnpack).is_ok());
+            assert!(validate_encoder_batch(Some(size), Settings { workers: 2, ..config }, Provider::Xnnpack).is_ok());
+        }
+        for size in [0,2,3,5,6,7,9] {
+            assert!(validate_encoder_batch(Some(size), config, Provider::Xnnpack).is_err());
+        }
+        assert!(validate_encoder_batch(Some(4), config, Provider::Cpu).is_err());
+        assert!(validate_encoder_batch(Some(4), Settings { workers: 3, ..config }, Provider::Xnnpack).is_err());
+        assert!(validate_encoder_batch(Some(4), Settings { xnnpack_threads: Some(2), ..config }, Provider::Xnnpack).is_err());
+        assert!(validate_encoder_batch(None, config, Provider::Cpu).is_ok());
     }
     #[test]
     fn trace_keeps_provider_and_operator_separate() {
