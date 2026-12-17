@@ -249,11 +249,49 @@ pub struct FeatureReport {
     pub decoder_diagnostics: Option<crate::essentia_worker::DecoderDiagnostics>,
 }
 
+const PATCH_FLOATS: usize = 128 * 96;
+const EMBEDDING_FLOATS: usize = 1280;
+
+/// Bounded, per-song input buffer. Batch one passes the existing patch
+/// directly; larger batches preserve order and flush their real-size tail.
+struct EncoderBatch {
+    size: usize,
+    pending: Vec<f32>,
+}
+
+impl EncoderBatch {
+    fn new(size: usize) -> Self {
+        Self { size, pending: if size == 1 { Vec::new() } else { Vec::with_capacity(size * PATCH_FLOATS) } }
+    }
+
+    fn push(&mut self, patch: Vec<f32>, infer: &mut impl FnMut(&[f32], usize) -> Result<()>) -> Result<()> {
+        if patch.len() != PATCH_FLOATS { bail!("Invalid EffNet patch length"); }
+        if self.size == 1 { return infer(&patch, 1); }
+        self.pending.extend_from_slice(&patch);
+        if self.pending.len() == self.size * PATCH_FLOATS { self.finish(infer)?; }
+        Ok(())
+    }
+
+    fn finish(&mut self, infer: &mut impl FnMut(&[f32], usize) -> Result<()>) -> Result<()> {
+        if !self.pending.is_empty() {
+            infer(&self.pending, self.pending.len() / PATCH_FLOATS)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+}
+
+fn valid_embedding_batch(shape: &[i64], values: &[f32], n: usize) -> bool {
+    shape == [n as i64, EMBEDDING_FLOATS as i64] && values.len() == n * EMBEDDING_FLOATS
+        && values.iter().all(|v| v.is_finite())
+}
+
 pub struct FeatureEngine {
     encoder: Session,
     heads: Vec<(Profile, Session)>,
     embedding_enabled: bool,
     profile_inference: bool,
+    encoder_batch_size: usize,
     last_song_embedding: Option<crate::song_embedding::SongEmbedding>,
     load_secs: f64,
     counted_load: bool,
@@ -352,7 +390,7 @@ impl FeatureEngine {
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
             counted_load: false, threads, frontend,
-            embedding_enabled: false, profile_inference: false, last_song_embedding: None,
+            embedding_enabled: false, profile_inference: false, encoder_batch_size: 1, last_song_embedding: None,
             preprocessing: backend.preprocessing() })
     }
 
@@ -369,6 +407,16 @@ impl FeatureEngine {
             paths.insert(format!("head:{}", profile.descriptor.id), session.end_profiling()?);
         }
         Ok(paths)
+    }
+
+    /// Research only: never change the normal scanner's default or persist
+    /// batched results until the separate numeric qualification is complete.
+    #[cfg(feature = "research-x1")]
+    pub(crate) fn request_encoder_batch(&mut self, size: usize) -> Result<()> {
+        if !matches!(size, 1 | 4 | 8) { bail!("Research encoder batch must be 1, 4 or 8"); }
+        self.encoder_batch_size = size;
+        self.profile_inference = true; // verify actual encoder/head call counts
+        Ok(())
     }
 
     /// Opt in to bounded per-model timing, without changing the inference recipe.
@@ -401,10 +449,11 @@ impl FeatureEngine {
         // Rust preprocessing, preserving patch order and f64 summation.
         let encoder=&mut self.encoder;
         let heads=&mut self.heads;
-        let mut infer = |patch:Vec<f32>| -> Result<()> {
+        let batch_size = self.encoder_batch_size;
+        let mut infer_batch = |patches: &[f32], n: usize| -> Result<()> {
             let at=Instant::now();
             let phase_at = profile_on.then(Instant::now);
-            let input = TensorRef::from_array_view(([1usize, 128usize, 96usize], patch.as_slice()))?;
+            let input = TensorRef::from_array_view(([n, 128usize, 96usize], patches))?;
             if let Some(start) = phase_at {
                 encoder_timing.input_seconds += start.elapsed().as_secs_f64();
             }
@@ -416,39 +465,47 @@ impl FeatureEngine {
             let phase_at = profile_on.then(Instant::now);
             let mut vector = None;
             for output in outputs.values() {
-                let (_, tensor) = output.try_extract_tensor::<f32>()?;
-                if tensor.len() == 1280 {
+                let (shape, tensor) = output.try_extract_tensor::<f32>()?;
+                // Preserve the exact legacy selection for batch one.
+                if (batch_size == 1 && tensor.len() == EMBEDDING_FLOATS)
+                    || (batch_size > 1 && valid_embedding_batch(&shape[..], tensor, n)) {
                     vector = Some(tensor.to_vec());
                     break;
                 }
             }
-            let vector = vector.context("EffNet did not output a 1280-dimensional embedding")?;
+            let vectors = vector.context("EffNet did not output the expected batch of 1280-dimensional embeddings")?;
             if let Some(start) = phase_at {
                 encoder_timing.output_seconds += start.elapsed().as_secs_f64();
                 encoder_timing.calls += 1;
             }
-            if let Some(ref mut embedding_sums) = embedding_sums {
-                let phase_at = profile_on.then(Instant::now);
-                crate::song_embedding::add_patch(embedding_sums, &vector)?;
-                if let Some(start) = phase_at {
-                    patch_aggregation_seconds += start.elapsed().as_secs_f64();
+            // Heads still consume one embedding at a time in original patch
+            // order; the f64 accumulators and denominator are unchanged.
+            for vector in vectors.chunks_exact(EMBEDDING_FLOATS) {
+                if let Some(ref mut embedding_sums) = embedding_sums {
+                    let phase_at = profile_on.then(Instant::now);
+                    crate::song_embedding::add_patch(embedding_sums, vector)?;
+                    if let Some(start) = phase_at {
+                        patch_aggregation_seconds += start.elapsed().as_secs_f64();
+                    }
                 }
+                for (i, (profile, session)) in heads.iter_mut().enumerate() {
+                    let timing = head_timings.as_mut().map(|times| &mut times[i]);
+                    let scores = classify_profiled(session, vector, profile.labels.len(), profile.descriptor.output_type, timing)?;
+                    let phase_at = profile_on.then(Instant::now);
+                    for (sum, value) in sums[i].iter_mut().zip(scores) {
+                        *sum += f64::from(value);
+                    }
+                    if let Some(start) = phase_at {
+                        patch_aggregation_seconds += start.elapsed().as_secs_f64();
+                    }
+                }
+                count+=1;
             }
-            for (i, (profile, session)) in heads.iter_mut().enumerate() {
-                let timing = head_timings.as_mut().map(|times| &mut times[i]);
-                let scores = classify_profiled(session, &vector, profile.labels.len(), profile.descriptor.output_type, timing)?;
-                let phase_at = profile_on.then(Instant::now);
-                for (sum, value) in sums[i].iter_mut().zip(scores) {
-                    *sum += f64::from(value);
-                }
-                if let Some(start) = phase_at {
-                    patch_aggregation_seconds += start.elapsed().as_secs_f64();
-                }
-            }
-            count+=1;
             inference_seconds+=at.elapsed().as_secs_f64();
             Ok(())
         };
+        let mut batch = EncoderBatch::new(batch_size);
+        let mut infer = |patch: Vec<f32>| batch.push(patch, &mut infer_batch);
         let (decode_seconds,features_seconds,decoder_diagnostics)=match self.frontend.as_mut() {
             Some(worker) if worker.streams_patches() => {
                 let native=worker.analyze_stream(path,max_patches,&mut infer)?;
@@ -474,6 +531,8 @@ impl FeatureEngine {
             }
         };
         drop(infer);
+        batch.finish(&mut infer_batch)?;
+        drop(infer_batch);
         if count==0 { bail!("No complete EffNet patches"); }
         let inference_profile = head_timings.map(|times| InferenceProfile {
             schema_version: 1,
@@ -2307,6 +2366,50 @@ mod tests {
                 ("genre".to_owned(), fake_result("genre", "genre", 87)),
             ]),
         }
+    }
+
+    #[test]
+    fn encoder_batches_preserve_order_and_unpadded_tail() {
+        for size in [1,4,8] {
+            for count in [0,1,3,4,8,19] {
+                let mut batch = EncoderBatch::new(size);
+                let mut calls = Vec::new();
+                let mut seen = Vec::new();
+                let mut consume = |data: &[f32], n: usize| -> Result<()> {
+                    assert_eq!(data.len(), n * PATCH_FLOATS);
+                    assert!(n > 0 && n <= size);
+                    calls.push(n);
+                    for patch in data.chunks_exact(PATCH_FLOATS) {
+                        assert!(patch.iter().all(|x| *x == patch[0]));
+                        seen.push(patch[0] as usize);
+                    }
+                    Ok(())
+                };
+                for i in 0..count {
+                    batch.push(vec![i as f32; PATCH_FLOATS], &mut consume).unwrap();
+                }
+                batch.finish(&mut consume).unwrap();
+                batch.finish(&mut consume).unwrap();
+                assert!(batch.pending.is_empty());
+                assert_eq!(seen, (0..count).collect::<Vec<_>>());
+                assert_eq!(calls.len(), count.div_ceil(size));
+                assert_eq!(calls.iter().sum::<usize>(), count);
+                if count % size != 0 { assert_eq!(calls.last(), Some(&(count % size))); }
+            }
+        }
+        let mut batch = EncoderBatch::new(4);
+        assert!(batch.push(vec![0.0; PATCH_FLOATS-1], &mut |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn encoder_batch_output_shape_is_not_inferred_from_length_alone() {
+        let mut values = vec![0.0; 4 * EMBEDDING_FLOATS];
+        assert!(valid_embedding_batch(&[4,1280], &values, 4));
+        assert!(!valid_embedding_batch(&[1,5120], &values, 4));
+        assert!(!valid_embedding_batch(&[1280,4], &values, 4));
+        assert!(!valid_embedding_batch(&[4,1280], &values[..values.len()-1], 4));
+        values[0] = f32::NAN;
+        assert!(!valid_embedding_batch(&[4,1280], &values, 4));
     }
 
     #[test]
