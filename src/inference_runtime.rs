@@ -31,7 +31,7 @@ impl Provider {
     pub fn session(self, env: &ort::environment::Environment, path: &Path,
                    threads: usize) -> Result<Session> {
         self.validate(threads)?;
-        let builder = Session::builder(env)?.with_intra_threads(threads)
+        let mut builder = Session::builder(env)?.with_intra_threads(threads)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         match self {
             Self::Cpu => Ok(builder.commit_from_file(path)?),
@@ -43,7 +43,7 @@ impl Provider {
                     }
                     // Registration failure is fatal, not an implicit CPU retry.
                     // Ordinary unsupported operators may still execute on CPU.
-                    let builder = builder.with_intra_op_spinning(false)
+                    let mut builder = builder.with_intra_op_spinning(false)
                         .map_err(|e| anyhow::anyhow!("{e}"))?
                         .with_execution_providers([ort::ep::XNNPACK::default()
                             .with_intra_op_num_threads(std::num::NonZeroUsize::new(1).unwrap())
