@@ -2371,6 +2371,31 @@ mod tests {
         }).collect()
     }
 
+    #[test]
+    fn candidate_provider_keys_are_distinct_and_cannot_mix_with_cpu_tracks() {
+        let report = fake_report();
+        let original = test_profiles(&report);
+        let mut cpu = original.clone();
+        retarget_inference_profiles(&mut cpu, &BackendChoice::Rust, Provider::Cpu).unwrap();
+        assert_eq!(cpu.iter().map(|p| &p.model_key).collect::<Vec<_>>(),
+                   original.iter().map(|p| &p.model_key).collect::<Vec<_>>());
+        let mut candidate = original.clone();
+        retarget_xnnpack_profiles(&mut candidate, PREPROCESSING, &"d".repeat(64)).unwrap();
+        let mut other = candidate.clone();
+        retarget_xnnpack_profiles(&mut other, PREPROCESSING, &"e".repeat(64)).unwrap();
+        for ((a,b),c) in original.iter().zip(&candidate).zip(&other) {
+            assert_ne!(a.model_key,b.model_key);
+            assert_ne!(b.model_key,c.model_key);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("features.db");
+        persist(&db,"song.flac",&report,Some((5000,12345))).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        assert_eq!(profile_conflicts(&conn,&original).unwrap(),0);
+        assert_eq!(profile_conflicts(&conn,&candidate).unwrap(),1);
+        assert!(check_profile_gate(&conn,&candidate,None,false,false).is_err());
+    }
+
     fn history_fixture_db() -> PathBuf {
         std::env::temp_dir().join(format!(
             "essentia-analysis-history-{}-{}.db", std::process::id(),
