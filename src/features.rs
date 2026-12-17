@@ -13,6 +13,7 @@ use std::{
 use crate::{ffmpeg_pcm_mono_16k, preprocess, sha256_file, storage, Timing};
 use crate::essentia_worker::{BackendChoice, EssentiaWorker};
 use crate::scan_progress::ScanProgress;
+use crate::inference_runtime::{Provider, XNNPACK_IDENTITY, XNNPACK_RECIPE};
 
 const PREPROCESSING: &str = crate::audio_decode::RUST_PREPROCESSING;
 const AGGREGATION: &str = "arithmetic_mean_of_per_patch_sigmoid_scores";
@@ -200,6 +201,29 @@ pub fn retarget_profiles(profiles: &mut [Profile], backend: &BackendChoice) -> R
     Ok(())
 }
 
+/// Keep unqualified provider results in their own exact profile. The existing
+/// profile gate prevents implicit mixing with historical CPU results. The
+/// executable identity is deliberately not normalized out of semantic keys.
+pub fn retarget_inference_profiles(profiles: &mut [Profile], backend: &BackendChoice,
+                                   provider: Provider) -> Result<()> {
+    if provider == Provider::Cpu { return Ok(()); }
+    let executable = std::env::current_exe()?;
+    retarget_xnnpack_profiles(profiles, backend.preprocessing(), &sha256_file(&executable)?)
+}
+
+fn retarget_xnnpack_profiles(profiles: &mut [Profile], preprocessing: &str,
+                            executable_sha256: &str) -> Result<()> {
+    for profile in profiles {
+        profile.hashes.insert(XNNPACK_IDENTITY.to_owned(), executable_sha256.to_owned());
+        profile.model_key = storage::model_key_for(
+            &profile.descriptor.embedding_model, &profile.descriptor.classification_model,
+            &profile.hashes, preprocessing, profile.descriptor.output_type.aggregation(),
+            &profile.labels, false,
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize)]
 pub struct ClassificationResult {
     pub capability: String,
@@ -244,6 +268,8 @@ pub struct FeatureReport {
     pub timings: Timing,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_profile: Option<InferenceProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference_provider: Option<Provider>,
     pub classifications: BTreeMap<String, ClassificationResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoder_diagnostics: Option<crate::essentia_worker::DecoderDiagnostics>,
@@ -259,6 +285,7 @@ pub struct FeatureEngine {
     counted_load: bool,
     threads: usize,
     frontend: Option<EssentiaWorker>,
+    inference_provider: Provider,
     preprocessing: &'static str,
 }
 
@@ -316,22 +343,23 @@ impl FeatureEngine {
     pub fn with_backend(
         profiles: Vec<Profile>, threads: usize, backend: &BackendChoice,
     ) -> Result<Self> {
+        Self::with_provider(profiles, threads, backend, Provider::Cpu)
+    }
+
+    pub fn with_provider(
+        profiles: Vec<Profile>, threads: usize, backend: &BackendChoice, provider: Provider,
+    ) -> Result<Self> {
+        provider.validate(threads)?;
         if profiles.is_empty() || threads == 0 {
             bail!("At least one model and one inference thread required");
         }
         crate::cpu_budget::verify_self()?;
         let started = Instant::now();
         let env = feature_environment()?;
-        let encoder = Session::builder(env)?
-            .with_intra_threads(threads)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .commit_from_file(&profiles[0].encoder_path)?;
+        let encoder = provider.session(env, &profiles[0].encoder_path, threads)?;
         let mut heads = Vec::new();
         for profile in profiles {
-            let session = Session::builder(env)?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .commit_from_file(&profile.head_path)?;
+            let session = provider.session(env, &profile.head_path, threads)?;
             heads.push((profile, session));
         }
         crate::cpu_budget::verify_self()?;
@@ -343,7 +371,7 @@ impl FeatureEngine {
                 ).with_verified_deployment(deployment_sha256.is_some()).with_decoder_policy(*decoder_policy).with_container_recovery(*container_recovery).with_patch_streaming(*patch_streaming).with_pcm_streaming(*pcm_streaming)),
         };
         Ok(Self { encoder, heads, load_secs: started.elapsed().as_secs_f64(),
-            counted_load: false, threads, frontend,
+            counted_load: false, threads, frontend, inference_provider: provider,
             embedding_enabled: false, profile_inference: false, last_song_embedding: None,
             preprocessing: backend.preprocessing() })
     }
@@ -508,6 +536,7 @@ impl FeatureEngine {
                 total_seconds: started.elapsed().as_secs_f64() + model_load_seconds,
             },
             inference_profile, classifications, decoder_diagnostics,
+            inference_provider: (self.inference_provider != Provider::Cpu).then_some(self.inference_provider),
         })
     }
 }
@@ -967,6 +996,7 @@ pub struct ScanOptions<'a> {
     pub workers: usize,
     pub dry_run: bool,
     pub backend: BackendChoice,
+    pub inference_provider: Provider,
 }
 
 /// Keep explicit research cohorts independent of Bliss's catalog while using
@@ -1204,9 +1234,11 @@ pub fn compare_profiles(db:&Path, models_dir:&Path, registry:Option<&Path>, mode
 
 fn scan_recipe(options:&ScanOptions<'_>,profiles:&[Profile],
     identities:&BTreeMap<String,crate::profile_identity::Identity>)->Result<crate::profile_identity::Recipe>{
+    let mut improvements = if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.pcm_streaming() { vec!["native-pcm-streaming-v1".into()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] };
+    if options.inference_provider == Provider::Xnnpack { improvements.push(XNNPACK_RECIPE.to_owned()); }
     crate::profile_identity::recipe(identities,
         profiles.iter().map(|p|(p.descriptor.id.clone(),p.labels.clone())).collect(),
-        options.threads,if options.backend.recovery_enabled() { vec![crate::container_recovery::ID.to_owned()] } else if options.backend.pcm_streaming() { vec!["native-pcm-streaming-v1".into()] } else if options.backend.patch_streaming() { vec!["native-patch-streaming-v1".into()] } else { vec![] })
+        options.threads, improvements)
 }
 
 fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profile], progress: &ScanProgress) -> Result<i64> {
@@ -1219,6 +1251,7 @@ fn start_history(conn: &Connection, options: &ScanOptions<'_>, profiles: &[Profi
     let recipe=scan_recipe(options,profiles,&identities)?;
     let settings = serde_json::json!({
         "analysis_recipe": recipe,
+        "inference_provider": options.inference_provider,
         "profile_identities": identities,
         "preprocessing_version": options.backend.preprocessing(),
         "decoder_warning_policy": crate::essentia_worker::guarded_policy(options.backend.preprocessing()).map(|p| p.name()),
@@ -1612,6 +1645,13 @@ fn reconcile_catalogue(
 pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<ScanSummary> {
     let started = Instant::now();
     progress.check_cancel()?;
+    options.inference_provider.validate(options.threads)?;
+    if options.inference_provider == Provider::Xnnpack &&
+        (options.reanalyse.is_some() || options.allow_profile_migration ||
+         options.admission_policy.is_some() || options.admission_policy_sha256.is_some() ||
+         options.remove_missing || options.reconcile_moved || options.embedding_dir.is_some()) {
+        bail!("XNNPACK candidate does not support admission, reanalysis, maintenance or embedding export; use a separate candidate database");
+    }
     if options.threads == 0 || options.max_new == Some(0) || options.max_errors == 0 {
         bail!("--threads, --max-new and --max-errors must be positive");
     }
@@ -1633,6 +1673,7 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
     progress.phase(format_args!("SCAN: verifying model profiles"));
     let mut profiles = load_profiles(options.models_dir, options.registry, options.models)?;
     retarget_profiles(&mut profiles, &options.backend)?;
+    retarget_inference_profiles(&mut profiles, &options.backend, options.inference_provider)?;
     let admission=load_admission(&options,&profiles)?;
     let retry=improvement_selection(&options)?;
     // Cheap database-only check before NAS manifest path validation.
@@ -1764,8 +1805,8 @@ pub fn scan(options: ScanOptions<'_>, progress: &mut ScanProgress) -> Result<Sca
             break;
         }
         if engine.is_none() {
-            let mut created = match FeatureEngine::with_backend(
-                profiles.clone(), options.threads, &options.backend,
+            let mut created = match FeatureEngine::with_provider(
+                profiles.clone(), options.threads, &options.backend, options.inference_provider,
             ) {
                 Ok(created) => created,
                 Err(error) => {
@@ -2011,8 +2052,8 @@ fn scan_parallel(
                         || match engine.as_mut() {
                                                 Some(engine) => engine.analyze(&task.path, None)
                                                     .map(|report| (report, engine.take_song_embedding())),
-                                                None => match FeatureEngine::with_backend(
-                                                    profiles.clone(), options.threads, &backend,
+                                                None => match FeatureEngine::with_provider(
+                                                    profiles.clone(), options.threads, &backend, options.inference_provider,
                                                 ) {
                                                     Ok(mut created) => {
                                                         if options.embedding_dir.is_some() {
@@ -2171,7 +2212,7 @@ mod tests {
             source_root: Some(music.as_path()), library_root: None,
             only_track: None, max_new: None, max_errors: 5,
             threads: 1, workers: 2, dry_run: true,
-            backend: BackendChoice::Rust,
+            backend: BackendChoice::Rust, inference_provider: Provider::Cpu,
             reanalyse: None, allow_profile_migration: false, requested_priority: None,
         };
         // Missing audio is a scanner-stage error, not silently lost in the manifest.
@@ -2213,7 +2254,7 @@ mod tests {
             registry: None, models: "genre", source_root: Some(music.as_path()),
             library_root: None, only_track: None, max_new: None,
             max_errors: 5, threads: 1, workers: 2, dry_run: true,
-            backend: BackendChoice::Rust,
+            backend: BackendChoice::Rust, inference_provider: Provider::Cpu,
             reanalyse: None, allow_profile_migration: false, requested_priority: None,
         };
         assert!(selected_tracks(&options, &mut ScanProgress::new(crate::scan_progress::ProgressMode::Quiet, false)).is_err());
@@ -2276,6 +2317,7 @@ mod tests {
             schema_version: 3, preprocessing_version: PREPROCESSING,
             decoder_diagnostics: None,
             inference_profile: None,
+            inference_provider: None,
             aggregation: AGGREGATION, audio_path: "track.flac".to_owned(),
             audio_sha256: "c".repeat(64), sample_rate: 16000,
             patches_analyzed: 5, threads: 1,
@@ -2400,7 +2442,7 @@ mod tests {
             admission_policy:None,admission_policy_sha256:None,embedding_dir:None,db:&db,models_dir:&models,
             registry:Some(&registry_path),models:"genre,moodtheme",source_root:Some(&music),library_root:None,
             only_track:None,reanalyse:Some("improved"),allow_profile_migration:false,requested_priority:None,
-            max_new:None,max_errors:5,threads:1,workers:2,dry_run:true,backend,
+            max_new:None,max_errors:5,threads:1,workers:2,dry_run:true,backend,inference_provider:Provider::Cpu,
         };
         let mut p=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
         assert!(scan(options(buffered.clone()),&mut p).is_err());
@@ -2738,7 +2780,7 @@ mod tests {
             models_dir:Path::new("unused"),registry:None,models:"genre,moodtheme",
             source_root:None,library_root:None,only_track:None,reanalyse:None,
             allow_profile_migration:false,requested_priority:None,max_new:None,
-            max_errors:1,threads:1,workers:1,dry_run:false,backend,
+            max_errors:1,threads:1,workers:1,dry_run:false,backend,inference_provider:Provider::Cpu,
         };
         let progress=ScanProgress::new(crate::scan_progress::ProgressMode::Quiet,false);
         let run=start_history(&conn,&options,&profiles,&progress).unwrap();
