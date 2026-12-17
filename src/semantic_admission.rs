@@ -887,6 +887,7 @@ mod tests{
             embedding_dir:None,db:&db,models_dir:&models,registry:Some(&registry),models:"genre,moodtheme",
             source_root:Some(&music),library_root:None,only_track:None,reanalyse:None,allow_profile_migration:false,
             requested_priority:None,max_new:None,max_errors:1,threads:1,workers,dry_run,backend:backend.clone(),
+            inference_provider:crate::inference_runtime::Provider::Cpu,
         };
         let mut progress=ScanProgress::new(ProgressMode::Quiet,false);
         assert!(features::scan(make_options(1,true,false),&mut progress).is_err());
