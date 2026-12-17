@@ -10,6 +10,7 @@ mod library_maintenance;
 mod missing_cleanup;
 mod track_reconciliation;
 mod features;
+mod inference_runtime;
 mod scan_history;
 mod profile_identity;
 mod semantic_admission;
@@ -164,6 +165,9 @@ enum Action {
         threads: usize,
         #[arg(long)]
         json: bool,
+        /// Explicit inference provider; XNNPACK is an ARM64 candidate, never the default.
+        #[arg(long, value_enum, default_value = "cpu")]
+        inference_provider: inference_runtime::Provider,
         /// Include per-model host elapsed timings in standalone JSON output.
         #[arg(long, requires = "json", conflicts_with = "db")]
         profile_inference: bool,
@@ -229,6 +233,9 @@ enum Action {
         max_errors: usize,
         #[arg(long, default_value_t = 1)]
         threads: usize,
+        /// Explicit inference provider; XNNPACK is an ARM64 candidate, never the default.
+        #[arg(long, value_enum, default_value = "cpu")]
+        inference_provider: inference_runtime::Provider,
         /// Parallel tracks: positive integer, auto (legacy headroom), or auto-N (explicit logical CPU reserve).
         #[arg(long, default_value = "1")]
         workers: String,
@@ -551,8 +558,12 @@ fn main() -> Result<()> {
         }
         Action::AnalyzeFeatures {
             source, models_dir, registry, models, audio_backend,
-            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming, max_patches, threads, json, profile_inference, db, track_key,
+            essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming, max_patches, threads, json, profile_inference, db, track_key, inference_provider,
         } => {
+            inference_provider.validate(threads)?;
+            if inference_provider == inference_runtime::Provider::Xnnpack && db.is_some() {
+                bail!("XNNPACK standalone analysis is read-only; use scan-features with a separate candidate database");
+            }
             if (container_recovery || native_pcm_streaming) && db.is_some() {
                 bail!("Recovery or PCM streaming persistence requires scan-features so the producing attempt and recipe are recorded; use standalone analysis without --db for a probe");
             }
@@ -564,7 +575,8 @@ fn main() -> Result<()> {
             )?.with_decoder_policy(decoder_warning_policy.as_deref())?.with_container_recovery(container_recovery)?.with_patch_streaming(native_patch_streaming)?.with_pcm_streaming(native_pcm_streaming)?;
             let mut profiles = features::load_profiles(&models_dir, registry.as_deref(), &models)?;
             features::retarget_profiles(&mut profiles, &backend)?;
-            let mut engine = features::FeatureEngine::with_backend(profiles, threads, &backend)?;
+            features::retarget_inference_profiles(&mut profiles, &backend, inference_provider)?;
+            let mut engine = features::FeatureEngine::with_provider(profiles, threads, &backend, inference_provider)?;
             if profile_inference { engine.request_inference_profile(); }
             let (report, evidence) = if db.is_some() || container_recovery || native_pcm_streaming {
                 let (report, proof) = source_guard::analyse_checked(&source, None,
@@ -600,12 +612,13 @@ fn main() -> Result<()> {
         }
         Action::ScanFeatures {
             bliss_db, tracks_file, exclude, remove_missing, reconcile_moved, admission_policy, admission_policy_sha256, embedding_dir, db, models_dir, registry, models, library_root,
-            source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers,
+            source_root, only_track, reanalyse, allow_profile_migration, max_new, max_errors, threads, workers, inference_provider,
             audio_backend, essentia_worker, essentia_timeout_seconds, decoder_warning_policy, container_recovery, native_patch_streaming, native_pcm_streaming,
             priority, progress, progress_events, lms_notify_port, progress_run_id, cancel_file, dry_run, json,
         } => {
             // Explicit reservation must precede notifier threads and every
             // worker/session/child. Legacy fixed and auto modes are unchanged.
+            inference_provider.validate(threads)?;
             let cpu_budget_report=cpu_budget::configure(&workers,threads,dry_run)?;
             let inline = lms_notify_port.is_none() && (audio_backend != "essentia" || decoder_warning_policy.is_some());
             let mut progress = scan_progress::ScanProgress::new(progress, inline);
@@ -647,7 +660,7 @@ fn main() -> Result<()> {
                 only_track: only_track.as_deref(),
                 reanalyse: reanalyse.as_deref(), allow_profile_migration, requested_priority: priority.as_deref(),
                 max_new, max_errors, threads, workers: worker_count,
-                dry_run, backend,
+                dry_run, backend, inference_provider,
             }, &mut progress)?;
             progress.finish();
             priority_report.collect_native_workers();
