@@ -29,3 +29,57 @@ the frozen, already hash-verified B0 model/worker inputs in a strictly
 isolated Pi staging directory. Execute a bounded four-track CPU/XNNPACK
 scan using distinct new SQLite databases; verify score/patch/audio
 identity and incremental skip. No new native ORT build is needed.
+
+## Four-track real MP3 CPU/XNNPACK comparison — 2026-12-18
+
+The second real-scan attempt on piCorePlayer 11.1.0 produced an uploaded
+`essentia-public-arm64-real-scan-host-v1` report with `status: PASS`.
+It used the exact publicly qualified scanner SHA256
+`3ed24311fa9cbcd0a1d3f5bb4ede5e9c6872971cf4a6848000be12b820b855fd`
+and pinned private B0 native worker bundle SHA256
+`33ce0af55971086a6aaef1f9a9fdd4ecae259303827276e2d34e533a08f0385a`.
+The two independent newly created SQLite v4 feature databases each
+contain **8 heads** (four tracks × moodtheme and genre), with the
+expected distinct CPU/XNNPACK profile keys, identical source-audio hashes
+and identical patch counts per corresponding head.
+
+| Measurement | CPU provider | XNNPACK candidate |
+| --- | ---: | ---: |
+| 4-song wall time, host runner (seconds) | 63.162 | 49.145 |
+| Scanner elapsed (seconds) | 62.580 | 48.554 |
+| Cumulative ONNX inference (worker-seconds) | 116.757 | 88.299 |
+| Cumulative decoding (worker-seconds) | 17.484 | 19.132 |
+| Workers / ORT threads | 2 / 1 | 2 / 1 |
+| New songs / failures | 4 / 0 | 4 / 0 |
+| Decoder warnings accepted (songs) | 2 | 2 |
+| Max sampled process-tree private memory (MiB) | 130.71 | 211.16 |
+
+**Observed speedups:** 1.285× wall-clock (22.2% less total time) and
+1.322× cumulative inference (24.4% less cumulative inference time).
+The peak sampled process-tree private memory increased by ~80.45 MiB
+for XNNPACK, although system available memory stayed above 2.6 GiB.
+Resource estimates from a four-song run are preliminary and workload-dependent.
+
+Across **572 stored float32 scores**, 499 bitwise values differed, but
+the maximum absolute deviation was just
+`5.960464477539063e-08` for both model heads. The comparison validates
+same-source / same-patch *experimental* numerical agreement; it does not
+automatically authorize historical feature reuse or identity equivalence.
+The follow-up incremental XNNPACK run analyzed 0 tracks, retained all 4
+as up-to-date, initialized 0 model sessions and completed in 2.652 s;
+its separate database now records 2 analysis runs.
+
+The host report confirms `existing_database_accessed=false`,
+`historical_feature_admission_performed=false` and
+`distribution_approved=false`. The two independent native runs each
+reported two decoder-warning-accepted tracks, whose messages were not
+included in the host summary and merit separate examination. Only four
+real MP3 sources have been tested, with a single CPU-then-XNNPACK order.
+Do not generalize the 1.285× speedup to a 65k-track scan or promote this
+candidate into the default provider on these data alone.
+
+Next qualification: a bounded, more diverse cohort with repeats and
+reversed provider order, independent SQLite evidence, score/ranking
+concordance, and explicit wall-time/resource comparisons. All tests must
+remain outside the production feature DB and must not trigger full
+library discovery.
