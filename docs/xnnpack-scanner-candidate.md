@@ -83,3 +83,34 @@ reversed provider order, independent SQLite evidence, score/ranking
 concordance, and explicit wall-time/resource comparisons. All tests must
 remain outside the production feature DB and must not trigger full
 library discovery.
+
+## Twenty-four-track ABBA cohort — PASS (2026-12-18)
+
+The user-supplied `cohort-report.json` confirms four complete, isolated,
+two-worker real-audio scans over 24 selected MP3s (CPU A, XNNPACK A,
+XNNPACK B, CPU B), followed by successful CPU and XNNPACK incremental
+replays. Every full run analyzed 24 tracks with zero failures; every
+separate SQLite v4 database stored 48 MoodTheme/Genre heads.
+
+Average full-scan wall time: **741.049 s CPU vs 581.233 s XNNPACK**
+(**1.275× speedup**, **21.57% elapsed-time reduction**). Peak sampled
+process-tree private memory: approximately **144 MiB CPU vs 201 MiB
+XNNPACK** (+57 MiB). Each provider reproduced its own 3,432 class
+scores *bit-for-bit* in its independent repeat. Cross-provider max
+absolute float32 deviation was `1.341104507446289e-07`; all 48
+Top-1 predictions and Top-3 class sets stayed unchanged. Exploratory
+classification-score nearest-neighbor identity also stayed unchanged
+for both heads. All four runs observed the same six MP3s with
+accepted native-decoder warnings (details warrant separate review).
+Both incremental replay scans skipped all 24 tracks without initializing
+models.
+
+**The engineering gate is now passed**, but the report explicitly
+retains `numeric_compatibility_admitted=false` and
+`distribution_approved=false`. Class-score parity does not prove
+1280D embedding equivalence or validate Lyrion's actual similarity
+metric. No production database was accessed, no historical feature
+admission occurred and no full-library scan was requested.
+
+See `docs/xnnpack-arm64-24-song-cohort-2026-12-18.md` for the
+reproducible measurements, provenance, resource caveats and next gates.
