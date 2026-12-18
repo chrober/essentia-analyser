@@ -1,0 +1,11 @@
+# ARM64 Rust distribution review — 2026-12-18
+
+Inventory run 50264614152, job 155031417819, revision aed50d249da81d74c05ba930d8277d4b54573afd: success. Artifact 17211378371 (452101 bytes), SHA256 e2b31f882a3cad80fd4a1bd4251076840ae9e74043336c30f49d031b4e3cb2d9, expires 2026-12-25. The log reports 101 packages including the scanner itself, 92 normal-reachable and nine build-only. Every listed package has a declared licence and at least one collected notice. This is a conservative graph, not final object membership; proc macros and build-feature dependencies can appear normal-reachable.
+
+Declared licences are predominantly MIT/Apache-2.0 alternatives. Additional cases: unicode-ident (MIT OR Apache-2.0) AND Unicode-3.0; webpki-root-certs CDLA-Permissive-2.0; hmac-sha256 ISC (build); linux-raw-sys and rustix include LLVM-exception alternatives; byteorder and memchr Unlicense OR MIT; zerocopy BSD-2-Clause OR Apache-2.0 OR MIT. Preserve all collected notices rather than stripping alternative texts. Legacy MIT/Apache-2.0 declarations require interpretation as alternatives based on upstream texts. No declared strong copyleft crate identified in the log; this does not establish completeness of embedded native code notices.
+
+The exact qualified scanner from producer run 50256791135 has SHA256 3ed24311fa9cbcd0a1d3f5bb4ede5e9c6872971cf4a6848000be12b820b855fd. Its ELF DT_NEEDED entries are libstdc++.so.6, libgcc_s.so.1, libm.so.6, libc.so.6 and ld-linux-aarch64.so.1. No dynamic libssl, libcrypto, libsqlite3 or libonnxruntime dependency is listed. This does not exclude static linkage. Cargo.toml explicitly enables rusqlite bundled; preserve SQLite upstream public-domain notice separately from libsqlite3-sys MIT. TLS-related crates occur in the inventory; inspect actual build/link evidence before asserting their exclusion.
+
+Remaining: inspect actual collected texts (including nested notices and Unicode/CDLA terms), SQLite amalgamation notice, exact build feature equivalence and static linkage, and native Eigen source availability. Carry evidence into the next public packaging run, without worker, models or private data. Do not mark distribution approved solely from successful inventory. No native rebuild needed for these review steps.
+
+Evidence reviewed here is the CI log and artifact metadata, not independently unpacked artifact contents.
