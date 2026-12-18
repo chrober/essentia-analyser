@@ -101,7 +101,8 @@ absolute float32 deviation was `1.341104507446289e-07`; all 48
 Top-1 predictions and Top-3 class sets stayed unchanged. Exploratory
 classification-score nearest-neighbor identity also stayed unchanged
 for both heads. All four runs observed the same six MP3s with
-accepted native-decoder warnings (details warrant separate review).
+accepted native-decoder warnings; the follow-up message review and
+independent FFmpeg duration check are documented in the cohort report.
 Both incremental replay scans skipped all 24 tracks without initializing
 models.
 
