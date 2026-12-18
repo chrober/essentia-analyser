@@ -100,8 +100,8 @@ For both `cpu_a vs xnnpack_a` and `cpu_b vs xnnpack_b`:
   0 rejected by decoder and **6 tracks with accepted decoder warnings**.
   Exactly the same six hashed track identities have warning records
   for each provider/run, with 12 warning head rows per database.
-  Warning contents and possible semantic effects were not included
-  in this summary; review the stored diagnostic messages separately.
+  The follow-up message review and independent FFmpeg duration check are
+  described below; neither establishes that all decoded samples are intact.
 - CPU and XNNPACK separate incremental replays: **0 newly analyzed**,
   **24 up-to-date**, **0 model sessions initialized**, no native child
   processes, 2.638 and 2.874 s total respectively.
@@ -122,9 +122,9 @@ historical CPU features.
 Do **not** rerun a full music library or merge the experimental provider
 to main solely on this evidence. Recommended next work, in order:
 
-1. Inspect the stored six-track native decoder warning messages and
-   establish whether they are harmless/expected or require tightening
-   `--decoder-warning-policy`.
+1. Preserve and surface accepted decoder warnings; the follow-up below
+   narrows the concern but does not establish that the six files are clean
+   or justify changing `--decoder-warning-policy`.
 2. Document and enforce the release/distribution license gates for the
    public ORT/XNNPACK SDK, native Essentia/FFmpeg worker, Rust crates,
    model assets and third-party notices. A technically working scanner
@@ -143,3 +143,61 @@ to main solely on this evidence. Recommended next work, in order:
 This evidence supersedes the earlier outstanding 4-track target test
 gate in `docs/xnnpack-scanner-candidate.md`; that earlier test remains
 a useful historical first qualification checkpoint.
+
+## Six-track decoder follow-up — 2026-12-18
+
+The user-supplied `decoder-warning-review.json` reports PASS for a
+read-only inspection of the four cohort databases. All four provider
+runs identified the same six tracks and the same warning content, one
+per track: `AudioLoader: avcodec_send_packet error: Invalid data found
+when processing input`. This is evidence against an XNNPACK-specific
+warning; it is not proof of the cause or of lossless decoding.
+
+The user-supplied `decoder-audio-check-20261218-181541.json` reports
+CHECKED for six subsequent Pi checks using separately installed FFmpeg
+and FFprobe. Both programs returned zero for each track. Decoded PCM
+was 8–48 ms shorter than the reported stream duration, with FFmpeg
+stderr containing two or three lines per file. The report intentionally
+records counts only, not stderr text; we cannot determine whether these
+messages correspond to the native Essentia warning. Size and mtime
+observations remained unchanged; this is not a byte-for-byte proof.
+
+These checks make a large duration loss less likely in the independent
+FFmpeg decode. FFmpeg duration estimates, MP3 padding and gapless
+handling can cause differences, and small missing samples, corruption,
+concealment or differences in Essentia's actual PCM remain possible.
+No claim is made that warnings are harmless, the files are undamaged,
+or that Essentia and FFmpeg decoded identical samples. Do not remove
+or suppress accepted-warning diagnostics on this evidence.
+
+The reports retain only hashed identifiers, not music paths. The review
+was read-only; the second check opened the six audio files read-only.
+The candidate remains experimental. No new compatibility admission,
+production database access or release approval follows.
+
+## Remaining independently scoped decisions
+
+- **Feature reuse and interoperability:** CPU and XNNPACK profiles have
+  distinct fingerprints; same-provider replay does not test cross-provider
+  reuse or Windows↔ARM64 interoperability. Before any such admission,
+  compare identified recipes, source identity and actual outputs on a
+  separately selected representative cohort, including embeddings and
+  the intended downstream similarity behavior where applicable. Declare
+  tolerances and acceptance criteria before evaluation and review the
+  runtime admission contract and both update directions. No threshold or
+  automatic admission is granted by the present report.
+- **Distribution:** inventory the exact candidate's Rust/ORT/XNNPACK
+  scanner and the separate Essentia/FFmpeg worker, transitive notices,
+  source/build provenance, model rights and actual package contents.
+  The existing Rust inventory is evidence toward, not completion of, this
+  work. The exact public scanner artifact and its applicable obligations
+  must also be assessed; an artifact can be public without a formal release.
+  Respect the project community mission and existing scope-aware policy.
+- **Platform reach:** the target is generic ARM64 Linux, but the current
+  real-audio evidence is for one piCorePlayer host and a 24-MP3 cohort.
+  Review ELF/runtime closure, supported ABI and other target environments
+  before broad support claims. Sampled resource figures are not maxima.
+
+See [cross-platform interoperability](cross-platform-library-interoperability.md),
+[ARM64 Rust distribution review](arm64-rust-distribution-review.md), and
+[community project policy](community-project-policy.md).
