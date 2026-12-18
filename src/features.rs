@@ -2383,7 +2383,8 @@ mod tests {
             let mut session = provider.session(env, Path::new(&model), 1).unwrap();
             let input = TensorRef::from_array_view(([1usize,1,3,3],data.as_slice())).unwrap();
             let outputs = session.run(ort::inputs![input]).unwrap();
-            let (_, values) = outputs.values().next().unwrap().try_extract_tensor::<f32>().unwrap();
+            let output = outputs.values().next().unwrap();
+            let (_, values) = output.try_extract_tensor::<f32>().unwrap();
             assert_eq!(values, &[6.,8.,12.,14.]);
         }
     }
