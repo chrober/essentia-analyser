@@ -1,0 +1,42 @@
+name: ARM64 Rust licence inventory
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/xnnpack-scanner-integration
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - scripts/collect-rust-license-inventory.py
+      - .github/workflows/rust-license-inventory.yml
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select qualified Rust toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+      - name: Collect locked dependency evidence
+        run: python3 scripts/collect-rust-license-inventory.py rust-license-evidence
+      - name: Summarize inventory
+        run: |
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          from pathlib import Path
+          r = json.loads(Path("rust-license-evidence/inventory.json").read_text())
+          print(Counter(p["scope"] for p in r["packages"]))
+          for p in r["packages"]:
+              print(p["scope"], p["name"], p["version"], p["license"], len(p["notices"]))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm64-rust-license-evidence
+          path: rust-license-evidence/
+          retention-days: 7
+          if-no-files-found: error
